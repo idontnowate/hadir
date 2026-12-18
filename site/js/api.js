@@ -1,0 +1,902 @@
+/*
+ * واجهة البيانات لصفحة الأستاذ: نفس أوامر النسخة السابقة لكنها تعمل داخل المتصفح.
+ * البيانات تُحفظ على الجهاز وتُزامن مع الخادم، والرمز المتغير وقرار قبول مسح الطلاب يتمّان هنا.
+ */
+import { TeacherData } from './core/model.js';
+import { Evaluator } from './core/evaluator.js';
+import { stepAt, stepStart, tokenFor, buildUrl } from './core/tokens.js';
+import { AppError, sectionLabel, toInt, randomId, fileSafe, today, sleep, cleanText } from './core/util.js';
+import { Remote, ERRORS, isOffline } from './remote.js';
+import { Syncer } from './sync.js';
+import { qrSvg } from './qr.js';
+import * as xlsx from './xlsx.js';
+
+const CFG = self.HADIR_CONFIG || {};
+const MODE = CFG.local ? 'local' : 'cloud';
+const VERSION = '2.0.0';
+const cloud = CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
+const local = MODE === 'local' ? new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
+const primary = MODE === 'local' ? local : cloud;
+
+const LS = { session: 'hadir.session', offset: 'hadir.offset', host: 'hadir.host', last: 'hadir.lastUser' };
+function lsGet(k, d = null) {
+  try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; }
+}
+function lsSet(k, v) {
+  try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ }
+}
+
+let offset = Number(lsGet(LS.offset, 0)) || 0; // server clock minus this device's clock
+const clock = () => Date.now() + offset;
+
+let session = null; // { account, tokens: { local?, cloud? } }
+let td = null;
+let syncer = null;
+let evaluator = null;
+let ticker = null;
+let lastQr = null;
+let inboxTimer = null;
+let inboxBusy = null;
+let netInfo = null;
+let netTimer = null;
+let clockTimer = null;
+let projectorWin = null;
+let projectorWatch = null;
+let pendingRestore = null;
+const listeners = new Map();
+const channel = 'BroadcastChannel' in self ? new BroadcastChannel('hadir-projector') : null;
+
+function emit(event, data) {
+  for (const cb of listeners.get(event) || []) {
+    try { cb(data); } catch (e) { console.error(e); }
+  }
+  if (event === 'qr:update' || event === 'live:record' || event === 'live:changed') postProjector();
+}
+
+const need = (cond, code, msg) => { if (!cond) throw new AppError(code, msg); };
+
+// ------------------------------------------------------------------ views (same shapes as the desktop app)
+function account() {
+  const a = session.account;
+  return { ...a, displayName: td.d.profile.displayName || a.displayName, subject: td.d.profile.subject || a.subject };
+}
+
+function publicSession(s) {
+  if (!s) return null;
+  const { secret, ...rest } = s;
+  return rest;
+}
+
+function boundInfo(st) {
+  const list = Object.values(st.devices || {}).filter((b) => b && b.id);
+  return { deviceBound: list.length > 0, deviceBoundAt: list.length ? Math.min(...list.map((b) => b.at || 0)) : null };
+}
+
+function studentRow(st, stats) {
+  return {
+    id: st.id,
+    name: st.name,
+    studentNo: st.studentNo,
+    notes: st.notes,
+    sectionId: st.sectionId,
+    ...boundInfo(st),
+    createdAt: st.createdAt,
+    stats: stats ? stats[st.id] : undefined,
+  };
+}
+
+function sectionWithSummary(sec) {
+  return { ...sec, label: sectionLabel(sec), summary: td.sectionSummary(sec.id) };
+}
+
+function sessionView(ses) {
+  return {
+    session: publicSession(ses),
+    section: sectionWithSummary(td.getSection(ses.sectionId)),
+    counts: td.sessionCounts(ses),
+    students: td.studentsOf(ses.sectionId).map((st) => ({ ...studentRow(st), record: td.getRecord(ses.id, st.id) })),
+  };
+}
+
+function liveView() {
+  if (!td) return null;
+  const ses = td.liveSession();
+  if (!ses || !td.getSection(ses.sectionId)) return null;
+  return { ...sessionView(ses), qr: lastQr && lastQr.sessionId === ses.id ? lastQr : null, projectorOpen: projectorOpen() };
+}
+
+function lanTarget() {
+  const ips = (netInfo && netInfo.ips) || [];
+  const pref = lsGet(LS.host);
+  const host = ips.includes(pref) ? pref : ips[0];
+  return host ? { host, port: netInfo.port } : null;
+}
+
+function studentBase() {
+  if (MODE === 'cloud') {
+    const u = new URL('s/', location.href);
+    return { url: u.origin + u.pathname, label: location.host };
+  }
+  const t = lanTarget();
+  return t ? { url: `http://${t.host}:${t.port}/s/`, label: `${t.host}:${t.port}`, host: t.host, port: t.port } : null;
+}
+
+function serverInfo() {
+  const st = syncer ? syncer.status() : {};
+  const t = MODE === 'local' ? lanTarget() : null;
+  const ips = (netInfo && netInfo.ips) || [];
+  const base = studentBase();
+  return {
+    mode: MODE,
+    version: VERSION,
+    cloudConfigured: !!cloud,
+    cloudLinked: !!(session && session.tokens && session.tokens.cloud),
+    sync: st,
+    online: primary ? primary.online !== false : false,
+    siteUrl: MODE === 'cloud' ? new URL('./', location.href).href : null,
+    studentUrl: base ? base.url : null,
+    // local network (local mode)
+    running: MODE === 'local' ? !!netInfo : true,
+    primary: t ? t.host : null,
+    port: t ? t.port : null,
+    alts: ips.filter((ip) => !t || ip !== t.host),
+    hosts: ips.map((address) => ({ address, name: '' })),
+    preferredHost: lsGet(LS.host),
+  };
+}
+
+function bootstrap() {
+  if (!session || !td) return { account: null, setup: primary ? null : 'NOT_CONFIGURED', mode: MODE };
+  return {
+    account: account(),
+    settings: td.settings,
+    sections: td.listSections().map(sectionWithSummary),
+    server: serverInfo(),
+    live: liveView(),
+    version: VERSION,
+    dataDir: '',
+    mode: MODE,
+  };
+}
+
+// ------------------------------------------------------------------ rotating QR
+function makeQr(ses) {
+  const now = clock();
+  const step = stepAt(ses, now);
+  const base = { sessionId: ses.id, step, stepStartsAt: stepStart(ses, step), rotateMs: ses.rotateMs, serverNow: now, paused: !!ses.paused };
+  if (ses.paused) return base;
+  const target = studentBase();
+  if (!target) return { ...base, error: 'network' };
+  const url = buildUrl(target.url, session.account.code, ses.id, step, tokenFor(ses, step));
+  return { ...base, url, svg: qrSvg(url), host: target.label, port: '', label: target.label, mode: MODE };
+}
+
+function stopTicker() {
+  if (ticker) clearTimeout(ticker);
+  ticker = null;
+}
+
+function startTicker() {
+  stopTicker();
+  const tick = () => {
+    ticker = null;
+    const ses = td ? td.liveSession() : null;
+    if (!ses) {
+      lastQr = null;
+      return;
+    }
+    try {
+      lastQr = makeQr(ses);
+      emit('qr:update', lastQr);
+    } catch (e) {
+      console.error('qr', e);
+    }
+    const next = stepStart(ses, stepAt(ses, clock()) + 1);
+    ticker = setTimeout(tick, Math.max(40, next - clock() + 15));
+  };
+  tick();
+}
+
+function endLive() {
+  if (!td) return null;
+  const ses = td.liveSession();
+  if (!ses) return null;
+  td.endSession(ses.id, clock());
+  syncer.commit();
+  stopTicker();
+  lastQr = null;
+  emit('live:changed', { live: false, sessionId: ses.id });
+  return ses;
+}
+
+function onRecord(evt) {
+  const ses = td.getSession(evt.sessionId);
+  const st = td.getStudent(evt.studentId);
+  emit('live:record', {
+    sessionId: evt.sessionId,
+    studentId: evt.studentId,
+    record: evt.record,
+    student: st ? { id: st.id, name: st.name, ...boundInfo(st) } : null,
+    counts: ses ? td.sessionCounts(ses) : null,
+  });
+}
+
+// ------------------------------------------------------------------ projector window
+function projectorOpen() {
+  return !!(projectorWin && !projectorWin.closed);
+}
+
+function postProjector() {
+  if (!channel || !td) return;
+  const live = td.liveSession();
+  const c = live ? td.sessionCounts(live) : null;
+  channel.postMessage({
+    type: 'state',
+    live: !!live,
+    qr: live && lastQr && lastQr.sessionId === live.id ? lastQr : null,
+    title: live ? `أخذ الحضور — ${sectionLabel(td.getSection(live.sectionId))}` : 'لا يوجد أخذ حضور الآن',
+    sub: live ? `${td.d.profile.subject || ''} · ${td.d.profile.displayName || ''}` : '',
+    present: c ? c.present + c.late : 0,
+    total: c ? c.total : 0,
+    mode: MODE,
+  });
+}
+if (channel) channel.onmessage = (e) => { if (e.data && e.data.type === 'hello') postProjector(); };
+
+function openProjector() {
+  if (projectorOpen()) {
+    projectorWin.focus();
+    return;
+  }
+  projectorWin = window.open('projector.html', 'hadir-projector', 'popup=yes,width=1200,height=800');
+  if (!projectorWin) throw new AppError('POPUP', 'المتصفح منع فتح شاشة العرض. اسمح بالنوافذ المنبثقة لهذا الموقع ثم حاول مرة أخرى');
+  clearInterval(projectorWatch);
+  projectorWatch = setInterval(() => {
+    if (!projectorOpen()) {
+      clearInterval(projectorWatch);
+      emit('live:changed', { projector: false });
+    }
+  }, 1000);
+  emit('live:changed', { projector: true });
+}
+
+// ------------------------------------------------------------------ inbox: students' scans waiting for a decision
+function inboxRemotes() {
+  const out = [];
+  if (primary && session && session.tokens[primary.id]) out.push(primary);
+  if (cloud && cloud !== primary && session && session.tokens.cloud) out.push(cloud);
+  return out;
+}
+
+// Scans for a lecture this device does not know yet (started on another device of the teacher and
+// not synced here) wait up to 10 minutes. They are left out of the next requests so they never hold up the rest.
+const deferred = new Map(); // remote id -> Map(scan id -> first seen)
+let deferredReset = 0;
+
+async function drainInbox(r) {
+  const token = session.tokens[r.id];
+  if (Date.now() - deferredReset > 30_000) {
+    deferred.clear();
+    deferredReset = Date.now();
+  }
+  if (!deferred.has(r.id)) deferred.set(r.id, new Map());
+  const waiting = deferred.get(r.id);
+  const skip = [...waiting.keys()].slice(-1500);
+  const res = await r.rpc('inbox', { p_token: token, p_limit: 200, p_skip: skip.length ? skip : null }, { timeout: 12000 });
+  const items = res.items || [];
+  if (!items.length || !td) return 0;
+  const results = [];
+  for (const it of items) {
+    if (!td.getSession(it.sid) && clock() - it.receivedAt < 10 * 60_000) {
+      waiting.set(it.id, Date.now());
+      continue;
+    }
+    let result;
+    try {
+      result = evaluator.handle(it);
+    } catch (e) {
+      console.error('evaluate', e);
+      result = { ok: false, code: 'INTERNAL', message: 'حدث خطأ أثناء التسجيل، امسح الرمز مرة أخرى' };
+    }
+    results.push({ id: it.id, result });
+  }
+  syncer.commit();
+  if (results.length) await r.rpc('resolve', { p_token: token, p_results: results });
+  return results.length;
+}
+
+function pollInbox() {
+  if (inboxBusy) return inboxBusy;
+  inboxBusy = (async () => {
+    let n = 0;
+    for (const r of inboxRemotes()) {
+      try {
+        n += await drainInbox(r);
+      } catch (e) {
+        if (e.code === 'AUTH') onAuthError(r.id);
+        else if (!isOffline(e)) console.error('inbox', e);
+      }
+    }
+    return n;
+  })().finally(() => { inboxBusy = null; });
+  return inboxBusy;
+}
+
+function scheduleInbox(ms) {
+  clearTimeout(inboxTimer);
+  inboxTimer = setTimeout(async () => {
+    if (!td) return;
+    const n = await pollInbox().catch(() => 0);
+    if (!td) return;
+    const live = td.liveSession();
+    // no connection: ask less often; the 'online' event asks again at once
+    const offline = navigator.onLine === false || inboxRemotes().every((r) => r.online === false);
+    scheduleInbox(live ? (n ? 250 : offline ? 3000 : 1000) : document.hidden ? 30000 : 10000);
+  }, ms);
+}
+
+// ------------------------------------------------------------------ clock, network, sync callbacks
+async function syncClock() {
+  if (!primary) return;
+  try {
+    const t0 = Date.now();
+    const r = await primary.rpc('time', {}, { timeout: 6000 });
+    const t1 = Date.now();
+    if (t1 - t0 < 4000 && Number.isFinite(r.now)) {
+      offset = Math.round(r.now - (t0 + t1) / 2);
+      lsSet(LS.offset, offset);
+    }
+  } catch { /* keep the last known offset */ }
+}
+
+async function refreshNet() {
+  if (MODE !== 'local') return null;
+  try {
+    const r = await fetch('api/info', { cache: 'no-store' });
+    netInfo = await r.json();
+  } catch {
+    netInfo = null;
+  }
+  return netInfo;
+}
+
+function onRemoteChange(keys) {
+  // a lecture from another device arrived: scans waiting for it can be decided now
+  if (keys.some((k) => k.startsWith('ses:'))) deferred.clear();
+  const wasLive = lastQr ? lastQr.sessionId : null;
+  const live = td.liveSession();
+  if (live && !ticker) startTicker();
+  if (!live && ticker) {
+    stopTicker();
+    lastQr = null;
+  }
+  if ((live ? live.id : null) !== wasLive || keys.some((k) => live && k === `ses:${live.id}`)) {
+    emit('live:sync', liveView());
+  }
+  emit('data:changed', { keys });
+}
+
+function onStatus() {
+  emit('sync:status', serverInfo());
+}
+
+function onAuthError(id) {
+  if (!session) return;
+  if (primary && id === primary.id) {
+    const acc = session.account;
+    closeAccount();
+    setSession(null);
+    emit('auth:lost', { username: acc.username });
+    return;
+  }
+  delete session.tokens[id];
+  setSession(session);
+  if (syncer) syncer.removeRemote(id);
+  onStatus();
+}
+
+// ------------------------------------------------------------------ account lifecycle
+function setSession(s) {
+  session = s;
+  lsSet(LS.session, s ? { account: s.account, tokens: s.tokens } : null);
+}
+
+function closeAccount() {
+  stopTicker();
+  clearTimeout(inboxTimer);
+  clearInterval(netTimer);
+  clearInterval(clockTimer);
+  if (syncer) syncer.close();
+  td = null;
+  syncer = null;
+  evaluator = null;
+  lastQr = null;
+}
+
+async function openAccount(acc) {
+  closeAccount();
+  const t = new TeacherData({ clock });
+  const s = new Syncer({ td: t, accountId: acc.id, onRemoteChange, onStatus, onAuthError });
+  await s.open();
+  td = t;
+  syncer = s;
+  evaluator = new Evaluator({ td, onRecord });
+  for (const r of [primary, cloud]) if (r && session.tokens[r.id]) syncer.addRemote(r, session.tokens[r.id]);
+  if (MODE === 'local') {
+    await refreshNet();
+    netTimer = setInterval(() => refreshNet().then(onStatus), 15000);
+  }
+  await syncClock();
+  clockTimer = setInterval(syncClock, 5 * 60_000);
+  if (!syncer.hasLocalData) {
+    // first time on this device: bring the data before showing it
+    await Promise.race([syncer.kick(), sleep(20000)]);
+  }
+  if (!td.d.profile.displayName) td.d.profile = { displayName: acc.displayName || '', subject: acc.subject || '' };
+  // a lecture left open for hours (closed tab, flat battery) is closed at its last activity
+  td.closeStaleSessions(clock(), 4 * 3_600_000);
+  syncer.commit();
+  syncer.start();
+  if (td.liveSession()) startTicker();
+  scheduleInbox(400);
+  lsSet(LS.last, { username: acc.username, displayName: account().displayName, subject: account().subject });
+}
+
+async function tryCloud(fn, params) {
+  if (!cloud || cloud === primary) return null;
+  try {
+    return await cloud.rpc(fn, params, { timeout: 8000 });
+  } catch (e) {
+    return { failed: e };
+  }
+}
+
+async function finishLogin(acc, tokens) {
+  setSession({ account: acc, tokens });
+  await openAccount(acc);
+  return bootstrap();
+}
+
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+  return name;
+}
+
+// ------------------------------------------------------------------ RPC methods
+const PUBLIC = new Set(['auth:accounts', 'auth:register', 'auth:login', 'auth:recover', 'app:bootstrap', 'app:info', 'qr:make']);
+
+const METHODS = {
+  // ---- auth
+  'auth:accounts': () => {
+    const last = lsGet(LS.last);
+    return last ? [last] : [];
+  },
+  'app:info': () => ({ mode: MODE, version: VERSION, configured: !!primary, cloudConfigured: !!cloud }),
+  'auth:register': async (p) => {
+    need(primary, 'NOT_CONFIGURED', ERRORS.NOT_CONFIGURED);
+    const morning = toInt(p.morningCount, 0, 0, 28);
+    const evening = toInt(p.eveningCount, 0, 0, 28);
+    need(morning + evening > 0, 'BAD_INPUT', 'حدد عدد الشعب الصباحية أو المسائية');
+    const r = await primary.rpc('register', { p_username: p.username, p_password: p.password, p_display_name: p.displayName, p_subject: p.subject });
+    const tokens = { [primary.id]: r.token };
+    if (MODE === 'local' && p.alsoCloud) {
+      const c = await tryCloud('register', {
+        p_username: r.account.username, p_password: p.password, p_display_name: r.account.displayName, p_subject: r.account.subject, p_id: r.account.id, p_code: r.account.code,
+      });
+      if (c && c.token) tokens.cloud = c.token;
+    }
+    setSession({ account: r.account, tokens });
+    await openAccount(r.account);
+    td.setProfile({ displayName: r.account.displayName, subject: r.account.subject });
+    td.setSectionCounts(morning, evening);
+    await syncer.commit();
+    lsSet(LS.last, { username: r.account.username, displayName: r.account.displayName, subject: r.account.subject });
+    return { recoveryKey: r.recoveryKey, state: bootstrap(), cloudLinked: !!tokens.cloud };
+  },
+  'auth:login': async (p) => {
+    need(primary, 'NOT_CONFIGURED', ERRORS.NOT_CONFIGURED);
+    const params = { p_username: p.username, p_password: p.password };
+    let r;
+    const tokens = {};
+    try {
+      r = await primary.rpc('login', params);
+      tokens[primary.id] = r.token;
+    } catch (e) {
+      if (!(MODE === 'local' && cloud && e.code === 'BAD_LOGIN')) throw e;
+      // the account may exist only on the website: copy it to this PC (same id, so the data follows)
+      const c = await tryCloud('login', params);
+      if (!c) throw e;
+      if (c.failed && !isOffline(c.failed)) throw c.failed;
+      if (c.failed) {
+        // the website could not be asked: the account may be there
+        throw new AppError('BAD_LOGIN', 'اسم المستخدم أو كلمة المرور غير صحيحة. إذا كان حسابك على الموقع فقط، اتصل بالإنترنت مرة واحدة ليُنقل إلى هذا الحاسوب');
+      }
+      r = await local.rpc('adopt', { p_account: c.account, p_password: p.password });
+      tokens.local = r.token;
+      tokens.cloud = c.token;
+    }
+    if (MODE === 'local' && !tokens.cloud) {
+      const c = await tryCloud('login', params);
+      if (c && c.token && c.account.id === r.account.id) tokens.cloud = c.token;
+    }
+    return finishLogin(r.account, tokens);
+  },
+  'auth:recover': async (p) => {
+    need(primary, 'NOT_CONFIGURED', ERRORS.NOT_CONFIGURED);
+    const params = { p_username: p.username, p_recovery_key: p.recoveryKey, p_new_password: p.newPassword };
+    try {
+      const r = await primary.rpc('recover', params);
+      return finishLogin(r.account, { [primary.id]: r.token });
+    } catch (e) {
+      if (!(MODE === 'local' && cloud && e.code === 'BAD_RECOVERY')) throw e;
+      const c = await tryCloud('recover', params);
+      if (!c || c.failed) throw e;
+      const r = await local.rpc('adopt', { p_account: c.account, p_password: p.newPassword });
+      return finishLogin(r.account, { local: r.token, cloud: c.token });
+    }
+  },
+  'auth:logout': async () => {
+    endLive();
+    let pending = 1;
+    if (syncer) {
+      await Promise.race([syncer.kick(), sleep(4000)]);
+      const st = Object.values(syncer.status());
+      pending = st.length ? st.reduce((n, r) => n + (r.pending || 0), 0) : 1;
+    }
+    const id = session ? session.account.id : null;
+    const tokens = session ? { ...session.tokens } : {};
+    for (const r of [primary, cloud]) if (r && tokens[r.id]) r.rpc('logout', { p_token: tokens[r.id] }, { timeout: 4000 }).catch(() => {});
+    if (projectorOpen()) projectorWin.close();
+    closeAccount();
+    setSession(null);
+    // a shared hall computer should not keep the teacher's data, unless something is still unsent
+    if (id && !pending) await Syncer.wipe(id).catch(() => {});
+    return true;
+  },
+  'app:bootstrap': async () => {
+    if (!primary) return { account: null, setup: 'NOT_CONFIGURED', mode: MODE };
+    const s = lsGet(LS.session);
+    if (!s || !s.account || !s.tokens || !s.tokens[primary.id]) return { account: null, mode: MODE };
+    if (!td || !session || session.account.id !== s.account.id) {
+      session = s;
+      await openAccount(s.account);
+    }
+    return bootstrap();
+  },
+
+  // ---- account
+  'account:update': async (p) => {
+    td.setProfile(p);
+    syncer.commit();
+    const prof = td.d.profile;
+    for (const r of [primary, cloud]) {
+      if (r && session.tokens[r.id]) r.rpc('update_profile', { p_token: session.tokens[r.id], p_display_name: prof.displayName, p_subject: prof.subject }, { timeout: 8000 }).catch(() => {});
+    }
+    session.account = { ...session.account, displayName: prof.displayName, subject: prof.subject };
+    setSession(session);
+    return account();
+  },
+  'account:changePassword': async (p) => {
+    await primary.rpc('change_password', { p_token: session.tokens[primary.id], p_old: p.oldPassword, p_new: p.newPassword });
+    if (MODE === 'local' && session.tokens.cloud) {
+      const c = await tryCloud('change_password', { p_token: session.tokens.cloud, p_old: p.oldPassword, p_new: p.newPassword });
+      if (c && c.failed) return { cloudFailed: true };
+    }
+    return true;
+  },
+  'account:newRecoveryKey': async (p) => (await primary.rpc('new_recovery', { p_token: session.tokens[primary.id], p_password: p.password })).recoveryKey,
+  'account:delete': async (p) => {
+    await primary.rpc('delete_account', { p_token: session.tokens[primary.id], p_password: p.password });
+    const id = session.account.id;
+    endLive();
+    closeAccount();
+    setSession(null);
+    await Syncer.wipe(id);
+    return true;
+  },
+  'account:linkCloud': async (p) => {
+    need(MODE === 'local' && cloud, 'BAD_INPUT', 'الموقع غير مربوط بقاعدة بيانات على الإنترنت');
+    const a = account();
+    let c = await cloud.rpc('register', { p_username: a.username, p_password: p.password, p_display_name: a.displayName, p_subject: a.subject, p_id: a.id, p_code: a.code }).catch((e) => ({ failed: e }));
+    if (c.failed && (c.failed.code === 'EXISTS' || c.failed.code === 'USERNAME_TAKEN')) {
+      // already on the website (linked before, or created there first)
+      c = await cloud.rpc('login', { p_username: a.username, p_password: p.password }).catch((e) => ({ failed: e }));
+      if (!c.failed && c.account.id !== a.id) throw new AppError('USERNAME_TAKEN', 'اسم المستخدم مستخدم على الموقع من حساب آخر. لا يمكن الربط بهذا الاسم');
+    }
+    if (c.failed) throw c.failed;
+    session.tokens.cloud = c.token;
+    setSession(session);
+    syncer.addRemote(cloud, c.token);
+    syncer.kick();
+    return serverInfo();
+  },
+  'account:unlinkCloud': () => {
+    delete session.tokens.cloud;
+    setSession(session);
+    syncer.removeRemote('cloud');
+    return serverInfo();
+  },
+
+  // ---- settings
+  'settings:update': (p) => td.updateSettings(p.patch || {}),
+
+  // ---- sections
+  'sections:list': () => td.listSections().map(sectionWithSummary),
+  'sections:add': (p) => sectionWithSummary(td.addSection(p.shift, p.name)),
+  'sections:rename': (p) => sectionWithSummary(td.renameSection(p.id, p.name)),
+  'sections:delete': (p) => {
+    td.deleteSection(p.id);
+    return true;
+  },
+  'sections:setCounts': (p) => {
+    const r = td.setSectionCounts(p.morning, p.evening);
+    return { blocked: r.blocked, sections: td.listSections().map(sectionWithSummary) };
+  },
+  'section:get': (p) => {
+    const sec = td.getSection(p.id);
+    need(sec, 'NO_SECTION', 'الشعبة غير موجودة');
+    const stats = td.studentStats(sec.id);
+    return {
+      section: sectionWithSummary(sec),
+      students: td.studentsOf(sec.id).map((st) => studentRow(st, stats)),
+      sessions: td.sessionsOf(sec.id).map((s) => ({ ...publicSession(s), counts: td.sessionCounts(s) })),
+    };
+  },
+
+  // ---- students
+  'students:add': (p) => {
+    const r = td.addStudents(p.sectionId, p.items || []);
+    return { added: r.added.length, skipped: r.skipped };
+  },
+  'students:update': (p) => studentRow(td.updateStudent(p.id, p.patch || {})),
+  'students:delete': (p) => td.deleteStudents(p.ids || []),
+  'students:resetDevice': (p) => studentRow(td.resetDevice(p.id)),
+  'students:parseText': (p) => xlsx.parseText(String(p.text || '')),
+  'students:importFile': async (p) => {
+    need(p.file && typeof p.file.arrayBuffer === 'function', 'BAD_INPUT', 'اختر ملفاً');
+    return { file: p.file.name, items: await xlsx.importStudentsFile(p.file) };
+  },
+  'students:template': async () => download(await xlsx.writeTemplate(), 'نموذج_أسماء_الطلاب.xlsx'),
+  'student:history': (p) => {
+    const st = td.getStudent(p.id);
+    need(st, 'NO_STUDENT', 'الطالب غير موجود');
+    const sessions = td.sessionsOf(st.sectionId).filter((s) => s.status === 'closed');
+    return {
+      student: studentRow(st, td.studentStats(st.sectionId)),
+      items: sessions.map((s) => ({ sessionId: s.id, startedAt: s.startedAt, counted: st.createdAt <= (s.endedAt || s.startedAt), record: td.getRecord(s.id, st.id) })),
+    };
+  },
+
+  // ---- live attendance
+  'live:get': () => liveView(),
+  'live:start': (p) => {
+    const ses = td.startSession(p.sectionId, randomId(10), clock());
+    syncer.commit();
+    lastQr = null;
+    startTicker();
+    emit('live:changed', { live: true, sessionId: ses.id });
+    scheduleInbox(300);
+    return liveView();
+  },
+  'live:resume': (p) => {
+    const ses = td.reopenSession(p.sessionId);
+    syncer.commit();
+    startTicker();
+    emit('live:changed', { live: true, sessionId: ses.id });
+    scheduleInbox(300);
+    return liveView();
+  },
+  'live:pause': (p) => {
+    const ses = td.liveSession();
+    if (!ses) return null;
+    td.setPaused(ses.id, !!p.paused);
+    syncer.commit();
+    startTicker();
+    return liveView();
+  },
+  'live:end': async () => {
+    const live = td.liveSession();
+    if (!live) return null;
+    // scans that already reached the server still count
+    await Promise.race([pollInbox().catch(() => 0), sleep(2500)]);
+    const ses = endLive();
+    return ses ? sessionView(td.getSession(ses.id)) : null;
+  },
+
+  // ---- sessions
+  'session:get': (p) => {
+    const ses = td.getSession(p.id);
+    need(ses, 'NO_SESSION', 'المحاضرة غير موجودة');
+    return sessionView(ses);
+  },
+  'session:mark': (p) => {
+    const rec = td.markManual(p.sessionId, p.studentId, p.status, clock());
+    const ses = td.getSession(p.sessionId);
+    const st = td.getStudent(p.studentId);
+    emit('live:record', { sessionId: p.sessionId, studentId: p.studentId, record: rec, student: { id: st.id, name: st.name }, counts: td.sessionCounts(ses), manual: true });
+    return { record: rec, counts: td.sessionCounts(ses) };
+  },
+  'session:markAll': (p) => {
+    const ses = td.getSession(p.sessionId);
+    need(ses, 'NO_SESSION', 'المحاضرة غير موجودة');
+    for (const st of td.studentsOf(ses.sectionId)) {
+      if (p.onlyUnmarked && td.getRecord(ses.id, st.id)) continue;
+      td.markManual(ses.id, st.id, p.status, clock());
+    }
+    emit('live:record', { sessionId: ses.id, counts: td.sessionCounts(ses), manual: true });
+    return sessionView(ses);
+  },
+  'session:review': (p) => {
+    const rec = td.getRecord(p.sessionId, p.studentId);
+    if (rec && rec.status === 'pending') {
+      if (p.approve) td.markManual(p.sessionId, p.studentId, 'present', clock());
+      else td.removeRecord(p.sessionId, p.studentId);
+      emit('live:record', { sessionId: p.sessionId, counts: td.sessionCounts(td.getSession(p.sessionId)), manual: true });
+    }
+    return sessionView(td.getSession(p.sessionId));
+  },
+  'session:note': (p) => publicSession(td.setSessionNote(p.id, p.note)),
+  'session:delete': (p) => {
+    if (td.liveSession()?.id === p.id) endLive();
+    td.deleteSession(p.id);
+    return true;
+  },
+
+  // ---- reports & export
+  'report:section': (p) => {
+    const sec = td.getSection(p.sectionId);
+    need(sec, 'NO_SECTION', 'الشعبة غير موجودة');
+    const sessions = td.sessionsOf(sec.id).filter((s) => s.status === 'closed').sort((a, b) => a.startedAt - b.startedAt);
+    const stats = td.studentStats(sec.id);
+    return {
+      section: sectionWithSummary(sec),
+      sessions: sessions.map((s) => ({ id: s.id, startedAt: s.startedAt, endedAt: s.endedAt })),
+      students: td.studentsOf(sec.id).map((st) => ({
+        ...studentRow(st, stats),
+        marks: Object.fromEntries(sessions.map((s) => [s.id, st.createdAt > (s.endedAt || s.startedAt) ? null : td.getRecord(s.id, st.id)?.status || 'absent'])),
+      })),
+    };
+  },
+  'atRisk:list': () => {
+    const out = [];
+    for (const sec of td.listSections()) {
+      const stats = td.studentStats(sec.id);
+      for (const st of td.studentsOf(sec.id)) {
+        const c = stats[st.id];
+        if (c.level === 'warn' || c.level === 'fail') out.push({ id: st.id, name: st.name, sectionId: sec.id, section: sectionLabel(sec), stats: c });
+      }
+    }
+    return out.sort((a, b) => b.stats.absencePct - a.stats.absencePct);
+  },
+  'recent:sessions': () => td.d.sessions
+    .filter((s) => td.getSection(s.sectionId))
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .slice(0, 8)
+    .map((s) => ({ ...publicSession(s), section: sectionLabel(td.getSection(s.sectionId)), counts: td.sessionCounts(s) })),
+  'export:section': async (p) => {
+    const sec = td.getSection(p.sectionId);
+    need(sec, 'NO_SECTION', 'الشعبة غير موجودة');
+    const acc = account();
+    return download(await xlsx.exportSections({ td, account: acc, sections: [sec] }), fileSafe(`حضور_${acc.subject}_${sectionLabel(sec)}_${today()}.xlsx`));
+  },
+  'export:all': async () => {
+    const acc = account();
+    return download(await xlsx.exportSections({ td, account: acc, sections: td.listSections() }), fileSafe(`حضور_${acc.subject}_كل_الشعب_${today()}.xlsx`));
+  },
+  'export:session': async (p) => {
+    const ses = td.getSession(p.id);
+    need(ses, 'NO_SESSION', 'المحاضرة غير موجودة');
+    const acc = account();
+    const d = new Date(ses.startedAt);
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return download(await xlsx.exportSession({ td, account: acc, session: ses }), fileSafe(`حضور_${acc.subject}_${sectionLabel(td.getSection(ses.sectionId))}_${day}.xlsx`));
+  },
+  'file:reveal': () => true,
+
+  // ---- connection
+  'server:info': async () => {
+    if (MODE === 'local') await refreshNet();
+    return serverInfo();
+  },
+  'server:setPreferredHost': (p) => {
+    lsSet(LS.host, p.address || null);
+    if (lastQr) startTicker();
+    return serverInfo();
+  },
+  'sync:now': async () => {
+    if (MODE === 'local') await refreshNet();
+    if (syncer) await syncer.kick();
+    await pollInbox().catch(() => 0);
+    return serverInfo();
+  },
+
+  // ---- backup
+  'backup:export': () => {
+    const acc = account();
+    const payload = { app: 'hadir', type: 'teacher-backup', version: 2, exportedAt: Date.now(), teacher: { displayName: acc.displayName, subject: acc.subject }, data: td.exportData() };
+    return download(new Blob([JSON.stringify(payload)], { type: 'application/json' }), fileSafe(`نسخة_احتياطية_حاضر_${acc.subject}_${today()}.hadir`));
+  },
+  'backup:pick': async (p) => {
+    need(p.file && typeof p.file.text === 'function', 'NO_FILE', 'اختر ملف النسخة أولاً');
+    let payload;
+    try {
+      payload = JSON.parse(await p.file.text());
+    } catch {
+      throw new AppError('BAD_FILE', 'الملف تالف أو ليس نسخة احتياطية من حاضر');
+    }
+    const d = payload && payload.app === 'hadir' ? payload.data : null;
+    if (!d || !Array.isArray(d.sections) || !Array.isArray(d.students) || !Array.isArray(d.sessions)) {
+      throw new AppError('BAD_FILE', 'الملف ليس نسخة احتياطية صحيحة من حاضر');
+    }
+    pendingRestore = payload;
+    return { file: p.file.name, teacher: payload.teacher, exportedAt: payload.exportedAt, sections: d.sections.length, students: d.students.length, sessions: d.sessions.length };
+  },
+  'backup:restore': () => {
+    need(pendingRestore, 'NO_FILE', 'اختر ملف النسخة أولاً');
+    endLive();
+    td.replaceAll(pendingRestore.data);
+    pendingRestore = null;
+    syncer.commit();
+    return bootstrap();
+  },
+
+  // ---- screen
+  'qr:make': (p) => qrSvg(String(p.text || '').slice(0, 600)),
+  'window:fullscreen': async (p) => {
+    const on = p.on === undefined ? !document.fullscreenElement : !!p.on;
+    try {
+      if (on && !document.fullscreenElement) await document.documentElement.requestFullscreen();
+      if (!on && document.fullscreenElement) await document.exitFullscreen();
+    } catch { /* not allowed on this browser */ }
+    return !!document.fullscreenElement;
+  },
+  'projector:open': () => {
+    openProjector();
+    return true;
+  },
+  'projector:close': () => {
+    if (projectorOpen()) projectorWin.close();
+    emit('live:changed', { projector: false });
+    return true;
+  },
+};
+
+async function call(method, payload) {
+  const fn = Object.prototype.hasOwnProperty.call(METHODS, method) ? METHODS[method] : null;
+  if (!fn) throw new Error(`unknown method ${method}`);
+  if (!PUBLIC.has(method) && !td) throw new AppError('AUTH', ERRORS.AUTH);
+  try {
+    return await fn(payload || {});
+  } finally {
+    if (syncer) syncer.commit();
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && td) {
+    if (syncer) syncer.kick();
+    scheduleInbox(100);
+  }
+});
+window.addEventListener('online', () => {
+  if (!td) return;
+  if (syncer) syncer.kick();
+  scheduleInbox(100);
+});
+
+window.hadir = {
+  call,
+  on(event, cb) {
+    if (!listeners.has(event)) listeners.set(event, new Set());
+    listeners.get(event).add(cb);
+    return () => listeners.get(event).delete(cb);
+  },
+  mode: MODE,
+  version: VERSION,
+};
+export { MODE, VERSION };

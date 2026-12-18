@@ -1,0 +1,57 @@
+/* تخزين محلي في المتصفح (IndexedDB): يبقى العمل ممكناً بدون إنترنت. */
+function req(r) {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+export function openDb(name, stores) {
+  return new Promise((resolve, reject) => {
+    const r = indexedDB.open(name, 1);
+    r.onupgradeneeded = () => {
+      for (const [store, keyPath] of Object.entries(stores)) {
+        if (!r.result.objectStoreNames.contains(store)) r.result.createObjectStore(store, { keyPath });
+      }
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.onblocked = () => reject(new Error('blocked'));
+  });
+}
+
+export async function getAll(db, store) {
+  return req(db.transaction(store).objectStore(store).getAll());
+}
+
+export async function get(db, store, key) {
+  return req(db.transaction(store).objectStore(store).get(key));
+}
+
+export function putMany(db, store, values) {
+  if (!values.length) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readwrite');
+    const os = tx.objectStore(store);
+    for (const v of values) os.put(v);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+export function del(db, store, key) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export function deleteDb(name) {
+  return new Promise((resolve) => {
+    const r = indexedDB.deleteDatabase(name);
+    r.onsuccess = r.onerror = r.onblocked = () => resolve();
+  });
+}

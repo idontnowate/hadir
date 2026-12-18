@@ -1,0 +1,34 @@
+# نشر موقع «حاضر» على GitHub Pages عند كل رفع إلى الفرع main
+name: نشر الموقع
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      # رقم نسخة جديد في كل نشر، فتظهر للمستخدمين رسالة «تحديث الآن» وتُستبدل الملفات المحفوظة في أجهزتهم
+      - name: ختم رقم النسخة
+        run: sed -i "s/self.HADIR_BUILD = '[^']*'/self.HADIR_BUILD = '${GITHUB_SHA::10}'/" site/version.js && cat site/version.js
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

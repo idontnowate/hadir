@@ -1,0 +1,6 @@
+# بيانات الخادم المحلي ونسخ احتياطية
+local/data/
+data/
+*.hadir
+node_modules/
+.DS_Store

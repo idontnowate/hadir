@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'">
+<title>حاضر - شاشة العرض</title>
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div class="projector">
+  <div class="p-head">
+    <h1 id="title">أخذ الحضور</h1>
+    <p id="sub"></p>
+  </div>
+  <div class="qr-box">
+    <div class="qr-frame"></div>
+    <div class="qr-svg" id="qr"></div>
+    <div class="qr-cover" id="cover"><div class="loader"></div></div>
+  </div>
+  <div class="rotate-bar"><i id="bar"></i></div>
+  <div class="p-foot">
+    <span id="hint">امسح الرمز من صفحة الطالب أو بكاميرا الهاتف</span>
+    <span>الحاضرون: <b class="num" id="count">0</b> / <span class="num" id="total">0</span></span>
+  </div>
+</div>
+<script src="js/projector.js"></script>
+</body>
+</html>

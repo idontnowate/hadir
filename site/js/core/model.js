@@ -1,0 +1,651 @@
+/*
+ * بيانات الأستاذ: الشعب والطلاب والمحاضرات وسجلات الحضور.
+ * تُخزَّن كوثائق منفصلة قابلة للمزامنة بين الهاتف والحاسوب والسحابة والخادم المحلي:
+ *   acct        الإعدادات وبيانات الأستاذ
+ *   sec:<id>    شعبة
+ *   stu:<id>    طالب
+ *   ses:<id>    محاضرة مع سجلات حضورها
+ * كل تعديل يحمل طابعاً زمنياً (u)، وعند التعارض يفوز الأحدث لكل وثيقة، ولكل طالب داخل سجل المحاضرة.
+ */
+import { randomId, randomHex, cleanText, toInt, AppError, SECTION_LETTERS, stableStringify } from './util.js';
+import { normalizeName } from './arabic.js';
+
+/**
+ * What to do with a scan the phone saved offline and sent later:
+ *  smart  - accept it if it arrives while the lecture is open (or just after it ends);
+ *           later arrivals wait for the teacher's approval
+ *  accept - accept whenever the timing is plausible
+ *  review - always wait for the teacher's approval
+ *  reject - never accept
+ */
+export const OFFLINE_POLICIES = ['smart', 'accept', 'review', 'reject'];
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  rotateSeconds: 2, // QR changes every N seconds
+  graceSeconds: 8, // how old a scanned code may be when it reaches the server
+  lateAfterMinutes: 0, // 0 = off; scans after N minutes are "late"
+  deviceBinding: true, // one phone per student
+  allowWeb: true, // kept for backups of the desktop version
+  webIpCheck: true, // local network: one student per IP address per lecture
+  offlinePolicy: 'smart',
+  offlineMaxHours: 72,
+  offlineToleranceSeconds: 10,
+  warnPercent: 10,
+  failPercent: 15,
+});
+
+export const PRESENT = new Set(['present', 'late']);
+export const STATUSES = new Set(['present', 'late', 'excused', 'absent', 'pending']);
+const SHIFTS = new Set(['morning', 'evening']);
+const STALE_RECORD = 5 * 60_000;
+
+export function sanitizeSettings(patch, base) {
+  const s = { ...base };
+  const p = patch || {};
+  if ('rotateSeconds' in p) s.rotateSeconds = toInt(p.rotateSeconds, 2, 1, 30);
+  if ('graceSeconds' in p) s.graceSeconds = toInt(p.graceSeconds, 8, 2, 60);
+  if ('lateAfterMinutes' in p) s.lateAfterMinutes = toInt(p.lateAfterMinutes, 0, 0, 240);
+  if ('deviceBinding' in p) s.deviceBinding = !!p.deviceBinding;
+  if ('allowWeb' in p) s.allowWeb = !!p.allowWeb;
+  if ('webIpCheck' in p) s.webIpCheck = !!p.webIpCheck;
+  if ('offlinePolicy' in p) s.offlinePolicy = OFFLINE_POLICIES.includes(p.offlinePolicy) ? p.offlinePolicy : 'smart';
+  if ('offlineMaxHours' in p) s.offlineMaxHours = toInt(p.offlineMaxHours, 72, 1, 24 * 30);
+  if ('offlineToleranceSeconds' in p) s.offlineToleranceSeconds = toInt(p.offlineToleranceSeconds, 10, 5, 600);
+  if ('warnPercent' in p) s.warnPercent = toInt(p.warnPercent, 10, 1, 100);
+  if ('failPercent' in p) s.failPercent = toInt(p.failPercent, 15, 1, 100);
+  if (s.failPercent < s.warnPercent) s.failPercent = s.warnPercent;
+  return s;
+}
+
+// ------------------------------------------------------------------ merging
+export const docKind = (key) => (key === 'acct' ? 'acct' : String(key).slice(0, 3));
+
+function pickLww(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  const ua = a.u || 0;
+  const ub = b.u || 0;
+  if (ua !== ub) return ua > ub ? a : b;
+  return stableStringify(a) >= stableStringify(b) ? a : b;
+}
+
+/** Combine two copies of the same document; the result does not depend on the order. */
+export function mergeDoc(key, a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  const kind = docKind(key);
+  if (kind === 'acct') {
+    const sa = (a.su || 0) > (b.su || 0) || ((a.su || 0) === (b.su || 0) && stableStringify(a.settings) >= stableStringify(b.settings));
+    const pa = (a.pu || 0) > (b.pu || 0) || ((a.pu || 0) === (b.pu || 0) && stableStringify(a.profile) >= stableStringify(b.profile));
+    return {
+      settings: sa ? a.settings : b.settings,
+      su: sa ? a.su || 0 : b.su || 0,
+      profile: pa ? a.profile : b.profile,
+      pu: pa ? a.pu || 0 : b.pu || 0,
+    };
+  }
+  if (kind !== 'ses' || a.del || b.del) return pickLww(a, b);
+  const base = pickLww(a, b);
+  const ra = a.records || {};
+  const rb = b.records || {};
+  const records = {};
+  for (const id of new Set([...Object.keys(ra), ...Object.keys(rb)])) records[id] = pickLww(ra[id], rb[id]);
+  return { ...base, records };
+}
+
+const liveRec = (r) => (r && r.status !== 'absent' ? r : null);
+
+// ------------------------------------------------------------------ teacher data
+export class TeacherData {
+  constructor({ clock } = {}) {
+    this.clock = clock || (() => Date.now());
+    this.d = {
+      settings: { ...DEFAULT_SETTINGS },
+      su: 0,
+      profile: { displayName: '', subject: '' },
+      pu: 0,
+      sections: [],
+      students: [],
+      sessions: [],
+      records: {},
+      tombs: {},
+    };
+    this.touched = new Set();
+    this.lastU = 0;
+  }
+
+  get settings() { return this.d.settings; }
+
+  now() { return this.clock(); }
+
+  /** A timestamp that never goes backwards on this device. */
+  stamp() {
+    const t = Math.max(this.now(), this.lastU + 1);
+    this.lastU = t;
+    return t;
+  }
+
+  touch(key) { this.touched.add(key); }
+
+  takeTouched() {
+    const t = [...this.touched];
+    this.touched.clear();
+    return t;
+  }
+
+  tomb(key) {
+    const id = key.slice(4);
+    this.d.tombs[key] = { id, del: 1, u: this.stamp() };
+    this.touch(key);
+  }
+
+  // ---------------------------------------------------------------- documents
+  allKeys() {
+    return [
+      'acct',
+      ...this.d.sections.map((s) => `sec:${s.id}`),
+      ...this.d.students.map((s) => `stu:${s.id}`),
+      ...this.d.sessions.map((s) => `ses:${s.id}`),
+      ...Object.keys(this.d.tombs),
+    ];
+  }
+
+  docData(key) {
+    const d = this.d;
+    if (key === 'acct') return { settings: { ...d.settings }, su: d.su, profile: { ...d.profile }, pu: d.pu };
+    const id = key.slice(4);
+    const kind = docKind(key);
+    if (kind === 'sec') { const s = this.getSection(id); if (s) return { ...s }; }
+    if (kind === 'stu') { const s = this.getStudent(id); if (s) return { ...s, devices: { ...(s.devices || {}) } }; }
+    if (kind === 'ses') {
+      const s = this.getSession(id);
+      if (s) return { ...s, records: { ...(d.records[id] || {}) } };
+    }
+    return d.tombs[key] ? { ...d.tombs[key] } : null;
+  }
+
+  applyDoc(key, data) {
+    const d = this.d;
+    if (key === 'acct') {
+      if (!data) return;
+      d.settings = sanitizeSettings(data.settings || {}, { ...DEFAULT_SETTINGS, ...(data.settings || {}) });
+      d.su = data.su || 0;
+      d.profile = { displayName: cleanText(data.profile?.displayName, 80), subject: cleanText(data.profile?.subject, 80) };
+      d.pu = data.pu || 0;
+      this.lastU = Math.max(this.lastU, d.su, d.pu);
+      return;
+    }
+    const id = key.slice(4);
+    const kind = docKind(key);
+    const list = kind === 'sec' ? 'sections' : kind === 'stu' ? 'students' : kind === 'ses' ? 'sessions' : null;
+    if (!list) return;
+    d[list] = d[list].filter((x) => x.id !== id);
+    delete d.tombs[key];
+    if (kind === 'ses') delete d.records[id];
+    if (!data) return;
+    this.lastU = Math.max(this.lastU, data.u || 0);
+    if (data.del) {
+      d.tombs[key] = { id, del: 1, u: data.u || 0 };
+      return;
+    }
+    if (kind === 'ses') {
+      const { records, ...ses } = data;
+      d.sessions.push({ ...ses, id });
+      d.records[id] = { ...(records || {}) };
+      for (const r of Object.values(d.records[id])) this.lastU = Math.max(this.lastU, r?.u || 0);
+    } else {
+      d[list].push({ ...data, id });
+    }
+  }
+
+  // ---------------------------------------------------------------- profile & settings
+  setProfile(p) {
+    const displayName = cleanText(p.displayName, 80);
+    const subject = cleanText(p.subject, 80);
+    if (displayName.length < 2) throw new AppError('BAD_INPUT', 'اكتب اسم الأستاذ');
+    if (!subject) throw new AppError('BAD_INPUT', 'اكتب اسم المادة');
+    this.d.profile = { displayName, subject };
+    this.d.pu = this.stamp();
+    this.touch('acct');
+    return this.d.profile;
+  }
+
+  updateSettings(patch) {
+    this.d.settings = sanitizeSettings(patch, this.settings);
+    this.d.su = this.stamp();
+    this.touch('acct');
+    return this.settings;
+  }
+
+  // ---------------------------------------------------------------- sections
+  listSections() {
+    const order = { morning: 0, evening: 1 };
+    return [...this.d.sections].sort((a, b) => order[a.shift] - order[b.shift] || a.order - b.order);
+  }
+
+  getSection(id) {
+    return this.d.sections.find((s) => s.id === id) || null;
+  }
+
+  _section(id) {
+    const s = this.getSection(id);
+    if (!s) throw new AppError('NO_SECTION', 'الشعبة غير موجودة');
+    return s;
+  }
+
+  addSection(shift, name) {
+    if (!SHIFTS.has(shift)) throw new AppError('BAD_INPUT', 'نوع الشعبة غير صحيح');
+    const same = this.d.sections.filter((s) => s.shift === shift);
+    let n = cleanText(name, 30);
+    if (!n) {
+      const used = new Set(same.map((s) => s.name));
+      n = SECTION_LETTERS.find((l) => !used.has(l)) || String(same.length + 1);
+    }
+    if (same.some((s) => s.name === n)) throw new AppError('EXISTS', `توجد شعبة ${n} في هذا الدوام مسبقاً`);
+    const order = same.reduce((m, s) => Math.max(m, s.order), -1) + 1;
+    const sec = { id: randomId(10), shift, name: n, order, createdAt: this.now(), u: this.stamp() };
+    this.d.sections.push(sec);
+    this.touch(`sec:${sec.id}`);
+    return sec;
+  }
+
+  renameSection(id, name) {
+    const sec = this._section(id);
+    const n = cleanText(name, 30);
+    if (!n) throw new AppError('BAD_INPUT', 'اكتب اسم الشعبة');
+    if (this.d.sections.some((s) => s.id !== id && s.shift === sec.shift && s.name === n)) {
+      throw new AppError('EXISTS', `توجد شعبة ${n} في هذا الدوام مسبقاً`);
+    }
+    sec.name = n;
+    sec.u = this.stamp();
+    this.touch(`sec:${id}`);
+    return sec;
+  }
+
+  sectionHasData(id) {
+    return this.d.students.some((s) => s.sectionId === id) || this.d.sessions.some((s) => s.sectionId === id);
+  }
+
+  deleteSection(id) {
+    this._section(id);
+    if (this.liveSession()?.sectionId === id) throw new AppError('LIVE', 'أنهِ أخذ الحضور لهذه الشعبة أولاً');
+    const removedSessions = this.d.sessions.filter((s) => s.sectionId === id).map((s) => s.id);
+    const removedStudents = this.d.students.filter((s) => s.sectionId === id).map((s) => s.id);
+    for (const sid of removedSessions) delete this.d.records[sid];
+    this.d.sessions = this.d.sessions.filter((s) => s.sectionId !== id);
+    this.d.students = this.d.students.filter((s) => s.sectionId !== id);
+    this.d.sections = this.d.sections.filter((s) => s.id !== id);
+    for (const sid of removedSessions) this.tomb(`ses:${sid}`);
+    for (const sid of removedStudents) this.tomb(`stu:${sid}`);
+    this.tomb(`sec:${id}`);
+    return { removedSessions };
+  }
+
+  /** Make the number of morning/evening sections match; only empty sections are removed. */
+  setSectionCounts(morning, evening) {
+    const want = { morning: toInt(morning, 0, 0, 28), evening: toInt(evening, 0, 0, 28) };
+    const blocked = [];
+    for (const shift of ['morning', 'evening']) {
+      let list = this.listSections().filter((s) => s.shift === shift);
+      while (list.length < want[shift]) {
+        this.addSection(shift);
+        list = this.listSections().filter((s) => s.shift === shift);
+      }
+      for (let i = list.length - 1; i >= want[shift]; i--) {
+        if (this.sectionHasData(list[i].id)) blocked.push(list[i].name);
+        else this.deleteSection(list[i].id);
+      }
+    }
+    return { blocked };
+  }
+
+  // ---------------------------------------------------------------- students
+  getStudent(id) {
+    return this.d.students.find((s) => s.id === id) || null;
+  }
+
+  studentsOf(sectionId) {
+    return this.d.students.filter((s) => s.sectionId === sectionId).sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+  }
+
+  findStudentByDevice(ch, deviceId) {
+    if (!deviceId) return null;
+    return this.d.students.find((s) => s.devices?.[ch]?.id === deviceId) || null;
+  }
+
+  addStudents(sectionId, items) {
+    this._section(sectionId);
+    const existing = new Set(this.studentsOf(sectionId).map((s) => normalizeName(s.name)));
+    let order = this.studentsOf(sectionId).reduce((m, s) => Math.max(m, s.order), -1) + 1;
+    const added = [];
+    const skipped = [];
+    const now = this.now();
+    for (const it of items || []) {
+      const name = cleanText(it?.name, 120);
+      if (name.length < 2) continue;
+      const norm = normalizeName(name);
+      if (!norm) continue;
+      if (existing.has(norm)) { skipped.push(name); continue; }
+      existing.add(norm);
+      const st = {
+        id: randomId(12),
+        sectionId,
+        name,
+        studentNo: cleanText(it?.studentNo, 40),
+        notes: '',
+        devices: {},
+        order: order++,
+        createdAt: now,
+        u: this.stamp(),
+      };
+      this.d.students.push(st);
+      this.touch(`stu:${st.id}`);
+      added.push(st);
+    }
+    return { added, skipped };
+  }
+
+  updateStudent(id, patch) {
+    const st = this.getStudent(id);
+    if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
+    if ('name' in patch) {
+      const name = cleanText(patch.name, 120);
+      if (name.length < 2) throw new AppError('BAD_INPUT', 'اكتب اسم الطالب');
+      st.name = name;
+    }
+    if ('studentNo' in patch) st.studentNo = cleanText(patch.studentNo, 40);
+    if ('notes' in patch) st.notes = cleanText(patch.notes, 300);
+    if ('sectionId' in patch && patch.sectionId !== st.sectionId) {
+      this._section(patch.sectionId);
+      st.sectionId = patch.sectionId;
+      st.order = this.studentsOf(patch.sectionId).reduce((m, s) => Math.max(m, s.order), -1) + 1;
+    }
+    st.u = this.stamp();
+    this.touch(`stu:${id}`);
+    return st;
+  }
+
+  deleteStudents(ids) {
+    const set = new Set((ids || []).filter((id) => this.getStudent(id)));
+    this.d.students = this.d.students.filter((s) => !set.has(s.id));
+    for (const id of set) this.tomb(`stu:${id}`);
+    return set.size;
+  }
+
+  resetDevice(id) {
+    const st = this.getStudent(id);
+    if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
+    st.devices = {};
+    st.u = this.stamp();
+    this.touch(`stu:${id}`);
+    return st;
+  }
+
+  bindDevice(student, ch, deviceId, at) {
+    if (!deviceId || student.devices?.[ch]?.id === deviceId) return;
+    student.devices = { ...(student.devices || {}), [ch]: { id: deviceId, at } };
+    student.u = this.stamp();
+    this.touch(`stu:${student.id}`);
+  }
+
+  // ---------------------------------------------------------------- sessions
+  getSession(id) {
+    return this.d.sessions.find((s) => s.id === id) || null;
+  }
+
+  _session(id) {
+    const s = this.getSession(id);
+    if (!s) throw new AppError('NO_SESSION', 'المحاضرة غير موجودة');
+    return s;
+  }
+
+  liveSession() {
+    return this.d.sessions.filter((s) => s.status === 'open').sort((a, b) => b.startedAt - a.startedAt)[0] || null;
+  }
+
+  sessionsOf(sectionId) {
+    return this.d.sessions.filter((s) => s.sectionId === sectionId).sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  _touchSes(ses) {
+    ses.u = this.stamp();
+    this.touch(`ses:${ses.id}`);
+  }
+
+  startSession(sectionId, sessionId, now) {
+    this._section(sectionId);
+    const live = this.liveSession();
+    if (live) throw new AppError('LIVE', 'يوجد أخذ حضور مفتوح لشعبة أخرى، أنهِه أولاً');
+    const ses = {
+      id: sessionId,
+      sectionId,
+      startedAt: now,
+      endedAt: null,
+      status: 'open',
+      paused: false,
+      rotateMs: this.settings.rotateSeconds * 1000,
+      secret: randomHex(32),
+      note: '',
+    };
+    this.d.sessions.push(ses);
+    this.d.records[ses.id] = {};
+    this._touchSes(ses);
+    return ses;
+  }
+
+  endSession(id, now) {
+    const ses = this._session(id);
+    if (ses.status === 'open') {
+      ses.status = 'closed';
+      ses.paused = false;
+      ses.endedAt = now;
+      this._touchSes(ses);
+    }
+    return ses;
+  }
+
+  reopenSession(id) {
+    const ses = this._session(id);
+    const live = this.liveSession();
+    if (live && live.id !== id) throw new AppError('LIVE', 'يوجد أخذ حضور مفتوح لشعبة أخرى، أنهِه أولاً');
+    ses.status = 'open';
+    ses.paused = false;
+    ses.endedAt = null;
+    this._touchSes(ses);
+    return ses;
+  }
+
+  setPaused(id, paused) {
+    const ses = this._session(id);
+    ses.paused = !!paused;
+    this._touchSes(ses);
+    return ses;
+  }
+
+  setSessionNote(id, note) {
+    const ses = this._session(id);
+    ses.note = cleanText(note, 200);
+    this._touchSes(ses);
+    return ses;
+  }
+
+  deleteSession(id) {
+    this._session(id);
+    this.d.sessions = this.d.sessions.filter((s) => s.id !== id);
+    delete this.d.records[id];
+    this.tomb(`ses:${id}`);
+  }
+
+  lastActivity(ses) {
+    const recs = Object.values(this.d.records[ses.id] || {});
+    return recs.reduce((m, r) => Math.max(m, r?.at || 0), ses.startedAt);
+  }
+
+  /** Close lectures left open (closed tab, flat battery) once nothing happened for a while. */
+  closeStaleSessions(now, idleMs = 0) {
+    let n = 0;
+    for (const ses of this.d.sessions) {
+      if (ses.status !== 'open') continue;
+      const last = this.lastActivity(ses);
+      if (now - last < idleMs) continue;
+      ses.status = 'closed';
+      ses.paused = false;
+      ses.endedAt = Math.max(ses.startedAt, Math.min(now, last + STALE_RECORD));
+      this._touchSes(ses);
+      n++;
+    }
+    return n;
+  }
+
+  // ---------------------------------------------------------------- records
+  recordsOf(sessionId) {
+    if (!this.d.records[sessionId]) this.d.records[sessionId] = {};
+    return this.d.records[sessionId];
+  }
+
+  /** The record of a student, or null when absent (an 'absent' entry only remembers a removal). */
+  getRecord(sessionId, studentId) {
+    return liveRec(this.d.records[sessionId]?.[studentId]);
+  }
+
+  setRecord(sessionId, studentId, rec) {
+    rec.u = this.stamp();
+    this.recordsOf(sessionId)[studentId] = rec;
+    this.touch(`ses:${sessionId}`);
+    return rec;
+  }
+
+  removeRecord(sessionId, studentId) {
+    if (!this.getRecord(sessionId, studentId)) return;
+    this.recordsOf(sessionId)[studentId] = { status: 'absent', at: this.now(), method: 'manual', u: this.stamp() };
+    this.touch(`ses:${sessionId}`);
+  }
+
+  /** Teacher sets a status by hand. 'absent' just removes the record. */
+  markManual(sessionId, studentId, status, now) {
+    this._session(sessionId);
+    const st = this.getStudent(studentId);
+    if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
+    if (!STATUSES.has(status) || status === 'pending') throw new AppError('BAD_INPUT', 'حالة غير صحيحة');
+    if (status === 'absent') {
+      this.removeRecord(sessionId, studentId);
+      return null;
+    }
+    const prev = this.getRecord(sessionId, studentId);
+    const rec = { ...(prev || {}), status, at: prev?.at || now, method: prev && prev.method !== 'manual' ? prev.method : 'manual', editedAt: now };
+    if (prev?.status === 'pending') delete rec.reason;
+    return this.setRecord(sessionId, studentId, rec);
+  }
+
+  findRecordBy(sessionId, field, value) {
+    if (!value) return null;
+    const recs = this.d.records[sessionId] || {};
+    for (const [studentId, r] of Object.entries(recs)) if (liveRec(r) && r[field] === value) return { studentId, record: r };
+    return null;
+  }
+
+  // ---------------------------------------------------------------- stats
+  /** Per-student counters over the closed sessions of a section. */
+  studentStats(sectionId) {
+    const sessions = this.sessionsOf(sectionId).filter((s) => s.status === 'closed');
+    const s = this.settings;
+    const out = {};
+    for (const st of this.studentsOf(sectionId)) {
+      const c = { present: 0, late: 0, excused: 0, absent: 0, pending: 0, total: 0 };
+      for (const ses of sessions) {
+        // A student added after a lecture is not counted absent for it.
+        if (st.createdAt > (ses.endedAt || ses.startedAt)) continue;
+        c.total++;
+        const status = this.getRecord(ses.id, st.id)?.status || 'absent';
+        c[status] = (c[status] || 0) + 1;
+      }
+      const absentLike = c.absent + c.pending;
+      c.attendancePct = c.total ? Math.round(((c.present + c.late) / c.total) * 100) : null;
+      c.absencePct = c.total ? Math.round((absentLike / c.total) * 1000) / 10 : 0;
+      c.level = !c.total ? 'none' : c.absencePct >= s.failPercent ? 'fail' : c.absencePct >= s.warnPercent ? 'warn' : 'ok';
+      out[st.id] = c;
+    }
+    return out;
+  }
+
+  sessionCounts(ses) {
+    const students = this.studentsOf(ses.sectionId).filter((st) => st.createdAt <= (ses.endedAt || this.now()) || this.getRecord(ses.id, st.id));
+    const c = { total: students.length, present: 0, late: 0, excused: 0, pending: 0, absent: 0 };
+    for (const st of students) {
+      const status = this.getRecord(ses.id, st.id)?.status || 'absent';
+      c[status] = (c[status] || 0) + 1;
+    }
+    return c;
+  }
+
+  sectionSummary(sectionId) {
+    const students = this.studentsOf(sectionId);
+    const sessions = this.sessionsOf(sectionId);
+    const closed = sessions.filter((s) => s.status === 'closed');
+    let sum = 0;
+    let n = 0;
+    for (const ses of closed) {
+      const c = this.sessionCounts(ses);
+      if (c.total) { sum += (c.present + c.late) / c.total; n++; }
+    }
+    const stats = this.studentStats(sectionId);
+    const levels = Object.values(stats).reduce((m, c) => { m[c.level] = (m[c.level] || 0) + 1; return m; }, {});
+    return {
+      students: students.length,
+      sessions: closed.length,
+      avgAttendance: n ? Math.round((sum / n) * 100) : null,
+      lastSessionAt: sessions[0]?.startedAt || null,
+      warn: levels.warn || 0,
+      fail: levels.fail || 0,
+      live: sessions.some((s) => s.status === 'open'),
+    };
+  }
+
+  // ---------------------------------------------------------------- backup
+  exportData() {
+    const d = this.d;
+    return {
+      settings: { ...d.settings },
+      sections: d.sections.map((s) => ({ ...s })),
+      students: d.students.map((s) => ({ ...s })),
+      sessions: d.sessions.map((s) => ({ ...s })),
+      records: Object.fromEntries(Object.entries(d.records).map(([k, v]) => [k, Object.fromEntries(Object.entries(v).filter(([, r]) => liveRec(r)))])),
+    };
+  }
+
+  /** Replace everything with a backup (from this website or from the desktop app). */
+  replaceAll(data) {
+    const old = this.allKeys().filter((k) => k !== 'acct' && !this.d.tombs[k]);
+    const keep = new Set();
+    const now = this.now();
+    const sections = (data.sections || []).filter((s) => s && s.id && SHIFTS.has(s.shift));
+    const secIds = new Set(sections.map((s) => s.id));
+    this.d.sections = sections.map((s, i) => ({
+      id: String(s.id), shift: s.shift, name: cleanText(s.name, 30) || SECTION_LETTERS[i % 28], order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
+    }));
+    this.d.students = (data.students || []).filter((s) => s && s.id && secIds.has(s.sectionId) && cleanText(s.name, 120).length >= 2).map((s, i) => ({
+      id: String(s.id), sectionId: s.sectionId, name: cleanText(s.name, 120), studentNo: cleanText(s.studentNo, 40), notes: cleanText(s.notes, 300),
+      devices: s.devices && typeof s.devices === 'object' ? s.devices : {}, order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
+    }));
+    const stuIds = new Set(this.d.students.map((s) => s.id));
+    this.d.sessions = [];
+    this.d.records = {};
+    for (const s of data.sessions || []) {
+      if (!s || !s.id || !secIds.has(s.sectionId)) continue;
+      const startedAt = toInt(s.startedAt, now);
+      this.d.sessions.push({
+        id: String(s.id), sectionId: s.sectionId, startedAt, endedAt: s.endedAt ? toInt(s.endedAt, startedAt) : startedAt + 60_000,
+        status: 'closed', paused: false, rotateMs: toInt(s.rotateMs, 2000, 1000, 30000), secret: /^[0-9a-f]{64}$/.test(s.secret || '') ? s.secret : randomHex(32), note: cleanText(s.note, 200), u: this.stamp(),
+      });
+      const recs = {};
+      for (const [stid, r] of Object.entries((data.records || {})[s.id] || {})) {
+        if (!stuIds.has(stid) || !r || !STATUSES.has(r.status) || r.status === 'absent') continue;
+        recs[stid] = { ...r, u: this.stamp() };
+      }
+      this.d.records[s.id] = recs;
+    }
+    if (data.settings) this.updateSettings(data.settings);
+    for (const k of this.allKeys()) { keep.add(k); this.touch(k); }
+    for (const k of old) if (!keep.has(k)) this.tomb(k);
+  }
+}

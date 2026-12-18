@@ -1,0 +1,254 @@
+// اختبارات منطق الحضور المشترك (يُشغَّل بـ node --test)
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+
+import { sha256, hmacSha256, toHex, hexToBytes } from '../site/js/core/sha256.js';
+import { tokenFor, verifyToken, stepAt, parseCode, extractCode, buildUrl } from '../site/js/core/tokens.js';
+import { normalizeName, matchStudent } from '../site/js/core/arabic.js';
+import { TeacherData, mergeDoc } from '../site/js/core/model.js';
+import { Evaluator } from '../site/js/core/evaluator.js';
+import { stableStringify } from '../site/js/core/util.js';
+
+test('sha256 and hmac match node:crypto', () => {
+  for (const s of ['', 'abc', 'حاضر'.repeat(40), 'x'.repeat(55), 'y'.repeat(64), 'z'.repeat(1000)]) {
+    assert.equal(toHex(sha256(s)), createHash('sha256').update(s).digest('hex'));
+    const key = 'ab'.repeat(32);
+    assert.equal(toHex(hmacSha256(hexToBytes(key), s)), createHmac('sha256', Buffer.from(key, 'hex')).update(s).digest('hex'));
+  }
+  const longKey = 'k'.repeat(100);
+  assert.equal(toHex(hmacSha256(longKey, 'm')), createHmac('sha256', longKey).update('m').digest('hex'));
+});
+
+test('tokens rotate, verify and travel in a link', () => {
+  const ses = { id: 'ABCD123456', secret: 'ab'.repeat(32), startedAt: 1_000_000, rotateMs: 2000 };
+  const expected = createHmac('sha256', Buffer.from(ses.secret, 'hex')).update('ABCD123456.7').digest('base64url').slice(0, 10);
+  assert.equal(tokenFor(ses, 7), expected);
+  assert.ok(verifyToken(ses, 7, expected));
+  assert.ok(!verifyToken(ses, 8, expected));
+  assert.equal(stepAt(ses, 1_000_000 + 5_999), 2);
+  const url = buildUrl('https://x.github.io/hadir/s/', 'Ab3dE5gH', ses.id, 7, expected);
+  assert.deepEqual(extractCode(url), { acct: 'Ab3dE5gH', sid: ses.id, step: 7, tok: expected });
+  assert.equal(parseCode('bad'), null);
+  assert.equal(extractCode('http://192.168.1.5:7676/s/#Ab3dE5gH.ABCD123456.7.' + expected).sid, ses.id);
+});
+
+test('arabic normalisation and matching', () => {
+  assert.equal(normalizeName('أحمدُ  علــي'), normalizeName('احمد علي'));
+  assert.equal(normalizeName('عبد الله'), normalizeName('عبدالله'));
+  assert.equal(normalizeName('فاطمة'), normalizeName('فاطمه'));
+  assert.notEqual(normalizeName('علاء'), normalizeName('علا'));
+  const list = [
+    { id: '1', name: 'أحمد علي حسين الجبوري' },
+    { id: '2', name: 'أحمد علي كاظم' },
+    { id: '3', name: 'زينب كريم عبد الله', studentNo: '55' },
+  ];
+  assert.equal(matchStudent({ name: 'احمد علي حسين' }, list).match.id, '1');
+  assert.equal(matchStudent({ name: 'اسم خطأ', studentNo: '55' }, list).match.id, '3');
+  assert.equal(matchStudent({ name: 'احمد علي' }, list).match, null);
+});
+
+// ------------------------------------------------------------------ evaluator
+function setup(settings = {}) {
+  let now = 10_000_000;
+  const clock = { get: () => now, set: (t) => { now = t; }, add: (ms) => { now += ms; } };
+  const td = new TeacherData({ clock: clock.get });
+  td.setProfile({ displayName: 'د. علي', subject: 'الرياضيات' });
+  td.updateSettings(settings);
+  const sec = td.addSection('morning');
+  td.addStudents(sec.id, [{ name: 'أحمد علي حسين' }, { name: 'زينب كريم عبد الله' }, { name: 'محمد جاسم محمد' }, { name: 'سارة محمد علي' }]);
+  const events = [];
+  const ev = new Evaluator({ td, onRecord: (e) => events.push(e) });
+  const ses = td.startSession(sec.id, 'SESS000001', now);
+  const scan = (body, extra = {}) => {
+    const step = body.step ?? stepAt(ses, now);
+    return ev.handle({ kind: 'scan', sid: ses.id, ch: 'web', receivedAt: now, ...extra, body: { step, tok: tokenFor(ses, step), ...body } });
+  };
+  const claim = (body, extra = {}) => ev.handle({ kind: 'claim', sid: ses.id, ch: 'web', receivedAt: now, ...extra, body });
+  return { td, ev, sec, ses, clock, scan, claim, events, student: (name) => td.studentsOf(sec.id).find((s) => s.name === name) };
+}
+
+test('scan by name marks present and binds the phone', () => {
+  const t = setup();
+  const r = t.scan({ dev: 'phoneA', name: 'احمد علي حسين' });
+  assert.equal(r.ok, true);
+  assert.equal(r.result, 'present');
+  assert.equal(r.student.name, 'أحمد علي حسين');
+  assert.equal(r.subject, 'الرياضيات');
+  assert.equal(t.student('أحمد علي حسين').devices.web.id, 'phoneA');
+  assert.equal(t.events.length, 1);
+  // Same phone again: recognised by the binding, not by the name.
+  t.clock.add(3000);
+  assert.equal(t.scan({ dev: 'phoneA', name: '' }).result, 'already');
+  // Another phone cannot use the bound name.
+  assert.equal(t.scan({ dev: 'phoneB', name: 'أحمد علي حسين' }).code, 'BOUND_OTHER');
+  // One phone cannot mark a second student in the same lecture.
+  t.td.resetDevice(t.student('أحمد علي حسين').id);
+  assert.equal(t.scan({ dev: 'phoneA', name: 'زينب كريم عبد الله' }).code, 'DEVICE_USED');
+});
+
+test('expired, forged and unknown codes are refused', () => {
+  const t = setup();
+  const step = stepAt(t.ses, t.clock.get());
+  t.clock.add(20_000);
+  assert.equal(t.scan({ dev: 'p1', name: 'سارة محمد علي', step }).code, 'EXPIRED');
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, receivedAt: t.clock.get(), body: { step: 1, tok: 'AAAAAAAAAA', dev: 'p1' } }).code, 'INVALID');
+  assert.equal(t.ev.handle({ kind: 'scan', sid: 'NOPE000000', receivedAt: t.clock.get(), body: { step: 1, tok: 'AAAAAAAAAA', dev: 'p1' } }).code, 'UNKNOWN_SESSION');
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, receivedAt: t.clock.get(), body: { step: 1 } }).code, 'BAD_REQUEST');
+});
+
+test('a scan that reached the server before the end still counts when processed later', () => {
+  const t = setup();
+  const arrived = t.clock.get() + 1000;
+  const step = stepAt(t.ses, arrived);
+  t.clock.add(60_000);
+  t.td.endSession(t.ses.id, t.clock.get());
+  const r = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: arrived, body: { step, tok: tokenFor(t.ses, step), dev: 'p9', name: 'محمد جاسم محمد' } });
+  assert.equal(r.result, 'present');
+});
+
+test('unknown name -> roster -> claim with the signed ticket', () => {
+  const t = setup();
+  const sel = t.scan({ dev: 'p5', name: 'شخص غير موجود' });
+  assert.equal(sel.code, 'SELECT');
+  assert.equal(sel.roster.length, 4);
+  const zainab = t.student('زينب كريم عبد الله');
+  assert.equal(t.claim({ ticket: sel.ticket, studentId: zainab.id, dev: 'other' }).code, 'TICKET_EXPIRED');
+  assert.equal(t.claim({ ticket: sel.ticket.slice(0, -2) + 'xx', studentId: zainab.id, dev: 'p5' }).code, 'TICKET_EXPIRED');
+  const ok = t.claim({ ticket: sel.ticket, studentId: zainab.id, dev: 'p5' });
+  assert.equal(ok.result, 'present');
+  assert.equal(ok.student.id, zainab.id);
+  // Remembered choice (hint) works next lecture without typing a name.
+  t.td.endSession(t.ses.id, t.clock.get());
+  const ses2 = t.td.startSession(t.sec.id, 'SESS000002', t.clock.get());
+  const step = stepAt(ses2, t.clock.get());
+  const r = t.ev.handle({ kind: 'scan', sid: ses2.id, ch: 'web', receivedAt: t.clock.get(), body: { step, tok: tokenFor(ses2, step), dev: 'p5' } });
+  assert.equal(r.student.id, zainab.id);
+  // Ticket expires after three minutes.
+  t.clock.add(1000);
+  const sel2 = t.ev.handle({ kind: 'scan', sid: ses2.id, ch: 'web', receivedAt: t.clock.get(), body: { step: stepAt(ses2, t.clock.get()), tok: tokenFor(ses2, stepAt(ses2, t.clock.get())), dev: 'p6', name: 'غير معروف' } });
+  t.clock.add(4 * 60_000);
+  assert.equal(t.claim({ ticket: sel2.ticket, studentId: t.student('سارة محمد علي').id, dev: 'p6' }, { sid: ses2.id }).code, 'TICKET_EXPIRED');
+});
+
+test('local network: IP check and separate phone binding per channel', () => {
+  const t = setup();
+  assert.equal(t.scan({ dev: 'L1', name: 'أحمد علي حسين' }, { ch: 'lan', ip: '192.168.1.20' }).result, 'present');
+  // A second student from the same address waits for the teacher (one phone, two browsers; or a router hiding the phones).
+  assert.equal(t.scan({ dev: 'L2', name: 'زينب كريم عبد الله' }, { ch: 'lan', ip: '192.168.1.20' }).result, 'pending');
+  const zainab = t.student('زينب كريم عبد الله');
+  assert.match(t.td.getRecord(t.ses.id, zainab.id).reason, /أحمد علي حسين/);
+  assert.equal(zainab.devices && zainab.devices.lan, undefined, 'a doubtful check-in does not link the phone');
+  assert.equal(t.scan({ dev: 'L2', name: 'زينب كريم عبد الله' }, { ch: 'lan', ip: '192.168.1.20' }).result, 'pending');
+  assert.equal(t.scan({ dev: 'L2', name: 'زينب كريم عبد الله' }, { ch: 'lan', ip: '192.168.1.21' }).result, 'present');
+  const ahmad = t.student('أحمد علي حسين');
+  assert.equal(ahmad.devices.lan.id, 'L1');
+  assert.equal(ahmad.devices.web, undefined);
+  // The same student may also use the website from his phone (a different browser storage).
+  t.td.endSession(t.ses.id, t.clock.get());
+  const ses2 = t.td.startSession(t.sec.id, 'SESS000003', t.clock.get());
+  const step = stepAt(ses2, t.clock.get());
+  const r = t.ev.handle({ kind: 'scan', sid: ses2.id, ch: 'web', receivedAt: t.clock.get(), body: { step, tok: tokenFor(ses2, step), dev: 'W1', name: 'أحمد علي حسين' } });
+  assert.equal(r.result, 'present');
+});
+
+test('offline scans: accepted in the lecture, reviewed after it, refused when stale', () => {
+  const t = setup();
+  const scannedAt = t.clock.get() + 500;
+  const step = stepAt(t.ses, scannedAt);
+  t.clock.add(90_000);
+  // phone clock is 50 s behind the server
+  const sentAt = t.clock.get() - 50_000;
+  const body = { step, tok: tokenFor(t.ses, step), dev: 'off1', name: 'سارة محمد علي', queued: true, scannedAt: scannedAt - 50_000, sentAt };
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body }).result, 'present');
+  // impossible timing -> pending
+  const bad = { ...body, dev: 'off2', name: 'محمد جاسم محمد', scannedAt: scannedAt - 50_000 + 120_000 };
+  const r2 = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: bad });
+  assert.equal(r2.result, 'pending');
+  // arrives long after the end -> review (smart)
+  t.td.endSession(t.ses.id, t.clock.get());
+  t.clock.add(10 * 60_000);
+  const late = { ...body, dev: 'off3', name: 'زينب كريم عبد الله', sentAt: t.clock.get() - 50_000 };
+  const r3 = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: late });
+  assert.equal(r3.result, 'pending');
+  assert.equal(t.td.getRecord(t.ses.id, t.student('زينب كريم عبد الله').id).reason, 'وصل بعد انتهاء المحاضرة');
+  // policy reject
+  t.td.updateSettings({ offlinePolicy: 'reject' });
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off4', name: 'أحمد علي حسين' } }).code, 'OFFLINE_REJECTED');
+  t.td.updateSettings({ offlinePolicy: 'smart', offlineMaxHours: 1 });
+  t.clock.add(2 * 3_600_000);
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off5', name: 'أحمد علي حسين' } }).code, 'OFFLINE_TOO_OLD');
+});
+
+test('paused lecture, late marking and manual edits', () => {
+  const t = setup({ lateAfterMinutes: 5 });
+  t.td.setPaused(t.ses.id, true);
+  assert.equal(t.scan({ dev: 'a', name: 'أحمد علي حسين' }).code, 'PAUSED');
+  t.td.setPaused(t.ses.id, false);
+  t.clock.add(6 * 60_000);
+  assert.equal(t.scan({ dev: 'a', name: 'أحمد علي حسين' }).result, 'late');
+  const sara = t.student('سارة محمد علي');
+  t.td.markManual(t.ses.id, sara.id, 'excused', t.clock.get());
+  assert.equal(t.td.sessionCounts(t.ses).excused, 1);
+  t.td.markManual(t.ses.id, sara.id, 'absent', t.clock.get());
+  assert.equal(t.td.getRecord(t.ses.id, sara.id), null);
+  t.td.endSession(t.ses.id, t.clock.get());
+  const stats = t.td.studentStats(t.sec.id);
+  assert.equal(stats[sara.id].absent, 1);
+  assert.equal(stats[t.student('أحمد علي حسين').id].late, 1);
+});
+
+// ------------------------------------------------------------------ sync merge
+test('two devices editing offline converge to the same data', () => {
+  let now = 50_000_000;
+  const a = new TeacherData({ clock: () => now });
+  a.setProfile({ displayName: 'د. علي', subject: 'فيزياء' });
+  const sec = a.addSection('morning');
+  a.addStudents(sec.id, [{ name: 'أحمد علي' }, { name: 'زينب كريم' }]);
+  const ses = a.startSession(sec.id, 'SESS0000AA', now);
+  const b = new TeacherData({ clock: () => now });
+  for (const k of a.allKeys()) b.applyDoc(k, a.docData(k));
+  a.takeTouched();
+  const [s1, s2] = a.studentsOf(sec.id);
+  // Device A marks one student, device B marks another and renames the section.
+  now += 1000;
+  a.markManual(ses.id, s1.id, 'present', now);
+  now += 1000;
+  b.markManual(ses.id, s2.id, 'late', now);
+  b.renameSection(sec.id, 'أ1');
+  now += 1000;
+  a.markManual(ses.id, s2.id, 'excused', now); // newer than B's mark
+  b.deleteStudents([s1.id]);
+  const keys = new Set([...a.allKeys(), ...b.allKeys()]);
+  const ab = {};
+  const ba = {};
+  for (const k of keys) {
+    ab[k] = mergeDoc(k, a.docData(k), b.docData(k));
+    ba[k] = mergeDoc(k, b.docData(k), a.docData(k));
+  }
+  assert.equal(stableStringify(ab), stableStringify(ba));
+  const m = new TeacherData({ clock: () => now });
+  for (const k of keys) m.applyDoc(k, ab[k]);
+  assert.equal(m.getSection(sec.id).name, 'أ1');
+  assert.equal(m.getStudent(s1.id), null);
+  assert.equal(m.getRecord(ses.id, s2.id).status, 'excused');
+  assert.equal(m.getRecord(ses.id, s1.id).status, 'present');
+  // idempotent
+  for (const k of keys) assert.equal(stableStringify(mergeDoc(k, ab[k], ab[k])), stableStringify(ab[k]));
+});
+
+test('backup restore replaces data and keeps it syncable', () => {
+  let now = 70_000_000;
+  const a = new TeacherData({ clock: () => now });
+  const sec = a.addSection('evening');
+  a.addStudents(sec.id, [{ name: 'علي حسين' }]);
+  const backup = JSON.parse(JSON.stringify(a.exportData()));
+  const other = a.addSection('morning');
+  a.takeTouched();
+  now += 5000;
+  a.replaceAll(backup);
+  assert.equal(a.getSection(other.id), null);
+  assert.ok(a.d.tombs[`sec:${other.id}`]);
+  assert.ok(a.takeTouched().includes(`sec:${other.id}`));
+  assert.equal(a.studentsOf(sec.id).length, 1);
+});

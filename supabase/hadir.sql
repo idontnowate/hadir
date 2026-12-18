@@ -1,0 +1,496 @@
+-- =====================================================================
+--  حاضر — قاعدة بيانات نظام تسجيل الحضور على Supabase
+--  الصق هذا الملف كاملاً في: Supabase ← SQL Editor ← New query ← Run
+--  يمكن تشغيله أكثر من مرة بأمان (للتحديث أيضاً)، ولا يمس أي جداول أخرى في المشروع.
+--
+--  الأمان: كل الجداول مغلقة (RLS بدون سياسات وبدون صلاحيات للمفتاح العام)،
+--  والوصول يتم فقط عبر الدوال أدناه التي تتحقق من رمز الدخول لكل أستاذ.
+--  ضع في الموقع المفتاح العام فقط (Publishable أو anon)، ولا تضع مفتاح secret أو service_role أبداً.
+-- =====================================================================
+
+create extension if not exists pgcrypto with schema extensions;
+
+-- ---------------------------------------------------------------- tables
+create table if not exists public.hadir_accounts (
+  id            uuid primary key default gen_random_uuid(),
+  username      text not null unique,
+  display_name  text not null default '',
+  subject       text not null default '',
+  code          text not null unique,          -- رمز عام قصير يظهر داخل رمز QR ليصل مسح الطالب لهذا الأستاذ
+  pw_hash       text not null,
+  rec_hash      text not null,
+  failed        int not null default 0,
+  locked_until  timestamptz,
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now()
+);
+
+create table if not exists public.hadir_logins (
+  token_hash  text primary key,
+  account_id  uuid not null references public.hadir_accounts(id) on delete cascade,
+  created_at  timestamptz not null default now(),
+  last_used   timestamptz not null default now()
+);
+create index if not exists hadir_logins_account on public.hadir_logins(account_id);
+
+create sequence if not exists public.hadir_rev_seq;
+
+create table if not exists public.hadir_docs (
+  account_id  uuid not null references public.hadir_accounts(id) on delete cascade,
+  key         text not null,
+  data        jsonb not null,
+  rev         bigint not null,
+  deleted     boolean not null default false,
+  updated_at  timestamptz not null default now(),
+  primary key (account_id, key)
+);
+create index if not exists hadir_docs_rev on public.hadir_docs(account_id, rev);
+
+create table if not exists public.hadir_scans (
+  id           bigint generated always as identity primary key,
+  account_id   uuid not null references public.hadir_accounts(id) on delete cascade,
+  sid          text not null,
+  kind         text not null,
+  body         jsonb not null,
+  device       text not null,
+  receipt      text not null,
+  received_at  timestamptz not null default clock_timestamp(),
+  result       jsonb,
+  result_at    timestamptz
+);
+create index if not exists hadir_scans_open on public.hadir_scans(account_id, id) where result is null;
+create index if not exists hadir_scans_device on public.hadir_scans(account_id, device, received_at);
+create index if not exists hadir_scans_received on public.hadir_scans(received_at);
+
+create table if not exists public.hadir_rate (
+  bucket        text primary key,
+  hits          int not null,
+  window_start  timestamptz not null
+);
+
+alter table public.hadir_accounts enable row level security;
+alter table public.hadir_logins   enable row level security;
+alter table public.hadir_docs     enable row level security;
+alter table public.hadir_scans    enable row level security;
+alter table public.hadir_rate     enable row level security;
+revoke all on table public.hadir_accounts, public.hadir_logins, public.hadir_docs, public.hadir_scans, public.hadir_rate from public, anon, authenticated;
+revoke all on sequence public.hadir_rev_seq from public, anon, authenticated;
+
+-- ---------------------------------------------------------------- helpers (not callable from the website)
+create or replace function public.hadir__ms(t timestamptz default clock_timestamp()) returns bigint
+language sql stable as $$ select (extract(epoch from t) * 1000)::bigint $$;
+
+create or replace function public.hadir__rand(n int, chars text) returns text
+language plpgsql volatile set search_path = public, extensions, pg_temp as $$
+declare
+  b bytea := gen_random_bytes(n);
+  s text := '';
+begin
+  for i in 0 .. n - 1 loop
+    s := s || substr(chars, 1 + (get_byte(b, i) % length(chars)), 1);
+  end loop;
+  return s;
+end $$;
+
+create or replace function public.hadir__sha(t text) returns text
+language sql immutable set search_path = public, extensions, pg_temp as $$ select encode(digest(t, 'sha256'), 'hex') $$;
+
+create or replace function public.hadir__norm_key(k text) returns text
+language sql immutable as $$ select upper(regexp_replace(coalesce(k, ''), '[^A-Za-z0-9]', '', 'g')) $$;
+
+create or replace function public.hadir__new_recovery() returns text
+language plpgsql volatile set search_path = public, extensions, pg_temp as $$
+declare r text := hadir__rand(12, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789');
+begin
+  return substr(r, 1, 4) || '-' || substr(r, 5, 4) || '-' || substr(r, 9, 4);
+end $$;
+
+create or replace function public.hadir__client_ip() returns text
+language plpgsql stable as $$
+declare h json;
+begin
+  begin
+    h := current_setting('request.headers', true)::json;
+  exception when others then
+    return 'unknown';
+  end;
+  return coalesce(nullif(btrim(split_part(h ->> 'x-forwarded-for', ',', 1)), ''), h ->> 'x-real-ip', 'unknown');
+end $$;
+
+-- true while the bucket has room; counts one hit
+create or replace function public.hadir__hit(p_bucket text, p_max int, p_window interval) returns boolean
+language plpgsql volatile set search_path = public, extensions, pg_temp as $$
+declare n int;
+begin
+  insert into hadir_rate as r (bucket, hits, window_start) values (p_bucket, 1, now())
+  on conflict (bucket) do update set
+    hits = case when r.window_start < now() - p_window then 1 else r.hits + 1 end,
+    window_start = case when r.window_start < now() - p_window then now() else r.window_start end
+  returning hits into n;
+  return n <= p_max;
+end $$;
+
+create or replace function public.hadir__account_json(a public.hadir_accounts) returns jsonb
+language sql stable as $$
+  select jsonb_build_object('id', a.id, 'username', a.username, 'displayName', a.display_name, 'subject', a.subject, 'code', a.code, 'createdAt', hadir__ms(a.created_at))
+$$;
+
+create or replace function public.hadir__new_token(p_account uuid) returns text
+language plpgsql volatile set search_path = public, extensions, pg_temp as $$
+declare t text := encode(gen_random_bytes(32), 'hex');
+begin
+  insert into hadir_logins (token_hash, account_id) values (hadir__sha(t), p_account);
+  delete from hadir_logins where account_id = p_account and last_used < now() - interval '120 days';
+  return t;
+end $$;
+
+create or replace function public.hadir__auth(p_token text) returns uuid
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid;
+  v_last timestamptz;
+  v_hash text;
+begin
+  if p_token is null or p_token !~ '^[0-9a-f]{64}$' then return null; end if;
+  v_hash := hadir__sha(p_token);
+  select account_id, last_used into v_id, v_last from hadir_logins where token_hash = v_hash;
+  if v_id is null then return null; end if;
+  if v_last < now() - interval '120 days' then
+    delete from hadir_logins where token_hash = v_hash;
+    return null;
+  end if;
+  if v_last < now() - interval '1 hour' then
+    update hadir_logins set last_used = now() where token_hash = v_hash;
+  end if;
+  return v_id;
+end $$;
+
+create or replace function public.hadir__check_password(p text) returns text
+language sql immutable as $$
+  select case when p is null or length(p) < 6 then 'WEAK_PASSWORD' when length(p) > 200 then 'BAD_INPUT' else null end
+$$;
+
+-- ---------------------------------------------------------------- public API (called from the website)
+create or replace function public.hadir_time() returns jsonb
+language sql volatile security definer set search_path = public, extensions, pg_temp as $$
+  select jsonb_build_object('now', hadir__ms(), 'app', 'hadir')
+$$;
+
+create or replace function public.hadir_register(
+  p_username text, p_password text, p_display_name text, p_subject text,
+  p_id uuid default null, p_code text default null
+) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_user text := lower(btrim(coalesce(p_username, '')));
+  v_name text := btrim(regexp_replace(coalesce(p_display_name, ''), '\s+', ' ', 'g'));
+  v_subject text := btrim(regexp_replace(coalesce(p_subject, ''), '\s+', ' ', 'g'));
+  v_code text;
+  v_key text := hadir__new_recovery();
+  v_ip text := hadir__client_ip();
+  v_err text;
+  a hadir_accounts;
+begin
+  if v_user !~ '^[a-z0-9_.\-\u0621-\u064a\u0660-\u0669]{3,32}$' then return jsonb_build_object('error', 'BAD_USERNAME'); end if;
+  v_err := hadir__check_password(p_password);
+  if v_err is not null then return jsonb_build_object('error', v_err); end if;
+  if length(v_name) < 2 or length(v_name) > 80 then return jsonb_build_object('error', 'BAD_NAME'); end if;
+  if length(v_subject) < 1 or length(v_subject) > 80 then return jsonb_build_object('error', 'BAD_SUBJECT'); end if;
+  if (v_ip <> 'unknown' and not hadir__hit('reg:' || v_ip, 20, interval '1 hour')) or not hadir__hit('reg:all', 500, interval '1 hour') then
+    return jsonb_build_object('error', 'RATE');
+  end if;
+  if exists (select 1 from hadir_accounts where username = v_user) then return jsonb_build_object('error', 'USERNAME_TAKEN'); end if;
+  if p_id is not null and exists (select 1 from hadir_accounts where id = p_id) then return jsonb_build_object('error', 'EXISTS'); end if;
+  if p_code ~ '^[A-Za-z0-9]{8}$' and not exists (select 1 from hadir_accounts where code = p_code) then
+    v_code := p_code;
+  else
+    loop
+      v_code := hadir__rand(8, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789');
+      exit when not exists (select 1 from hadir_accounts where code = v_code);
+    end loop;
+  end if;
+  insert into hadir_accounts (id, username, display_name, subject, code, pw_hash, rec_hash)
+  values (coalesce(p_id, gen_random_uuid()), v_user, v_name, v_subject, v_code,
+          crypt(p_password, gen_salt('bf', 10)), crypt(hadir__norm_key(v_key), gen_salt('bf', 10)))
+  returning * into a;
+  return jsonb_build_object('token', hadir__new_token(a.id), 'account', hadir__account_json(a), 'recoveryKey', v_key, 'now', hadir__ms());
+exception when unique_violation then
+  return jsonb_build_object('error', 'USERNAME_TAKEN');
+end $$;
+
+create or replace function public.hadir_login(p_username text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_user text := lower(btrim(coalesce(p_username, '')));
+  a hadir_accounts;
+begin
+  if hadir__client_ip() <> 'unknown' and not hadir__hit('login:' || hadir__client_ip(), 60, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
+  select * into a from hadir_accounts where username = v_user;
+  if a.id is null then
+    perform crypt(coalesce(p_password, ''), gen_salt('bf', 10)); -- same delay whether the user exists or not
+    return jsonb_build_object('error', 'BAD_LOGIN');
+  end if;
+  if a.locked_until is not null and a.locked_until > now() then
+    return jsonb_build_object('error', 'LOCKED', 'retryAfter', ceil(extract(epoch from a.locked_until - now())));
+  end if;
+  if a.pw_hash <> crypt(coalesce(p_password, ''), a.pw_hash) then
+    update hadir_accounts set
+      failed = case when failed + 1 >= 8 then 0 else failed + 1 end,
+      locked_until = case when failed + 1 >= 8 then now() + interval '10 minutes' else locked_until end
+    where id = a.id;
+    return jsonb_build_object('error', 'BAD_LOGIN');
+  end if;
+  update hadir_accounts set failed = 0, locked_until = null where id = a.id;
+  return jsonb_build_object('token', hadir__new_token(a.id), 'account', hadir__account_json(a), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_recover(p_username text, p_recovery_key text, p_new_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_user text := lower(btrim(coalesce(p_username, '')));
+  v_err text := hadir__check_password(p_new_password);
+  a hadir_accounts;
+begin
+  if v_err is not null then return jsonb_build_object('error', v_err); end if;
+  if hadir__client_ip() <> 'unknown' and not hadir__hit('login:' || hadir__client_ip(), 60, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
+  select * into a from hadir_accounts where username = v_user;
+  if a.id is null then
+    perform crypt('x', gen_salt('bf', 10));
+    return jsonb_build_object('error', 'BAD_RECOVERY');
+  end if;
+  if a.locked_until is not null and a.locked_until > now() then
+    return jsonb_build_object('error', 'LOCKED', 'retryAfter', ceil(extract(epoch from a.locked_until - now())));
+  end if;
+  if a.rec_hash <> crypt(hadir__norm_key(p_recovery_key), a.rec_hash) then
+    update hadir_accounts set
+      failed = case when failed + 1 >= 8 then 0 else failed + 1 end,
+      locked_until = case when failed + 1 >= 8 then now() + interval '10 minutes' else locked_until end
+    where id = a.id;
+    return jsonb_build_object('error', 'BAD_RECOVERY');
+  end if;
+  update hadir_accounts set pw_hash = crypt(p_new_password, gen_salt('bf', 10)), failed = 0, locked_until = null, updated_at = now() where id = a.id;
+  delete from hadir_logins where account_id = a.id;
+  return jsonb_build_object('token', hadir__new_token(a.id), 'account', hadir__account_json(a), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_logout(p_token text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+begin
+  if p_token ~ '^[0-9a-f]{64}$' then delete from hadir_logins where token_hash = hadir__sha(p_token); end if;
+  return jsonb_build_object('ok', true);
+end $$;
+
+create or replace function public.hadir_me(p_token text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare a hadir_accounts;
+begin
+  select * into a from hadir_accounts where id = hadir__auth(p_token);
+  if a.id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  return jsonb_build_object('account', hadir__account_json(a), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_update_profile(p_token text, p_display_name text, p_subject text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_name text := btrim(regexp_replace(coalesce(p_display_name, ''), '\s+', ' ', 'g'));
+  v_subject text := btrim(regexp_replace(coalesce(p_subject, ''), '\s+', ' ', 'g'));
+  a hadir_accounts;
+begin
+  if length(v_name) < 2 or length(v_name) > 80 then return jsonb_build_object('error', 'BAD_NAME'); end if;
+  if length(v_subject) < 1 or length(v_subject) > 80 then return jsonb_build_object('error', 'BAD_SUBJECT'); end if;
+  update hadir_accounts set display_name = v_name, subject = v_subject, updated_at = now()
+  where id = hadir__auth(p_token) returning * into a;
+  if a.id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  return jsonb_build_object('account', hadir__account_json(a));
+end $$;
+
+create or replace function public.hadir_change_password(p_token text, p_old text, p_new text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_err text := hadir__check_password(p_new);
+  a hadir_accounts;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_err is not null then return jsonb_build_object('error', v_err); end if;
+  select * into a from hadir_accounts where id = v_id;
+  if a.pw_hash <> crypt(coalesce(p_old, ''), a.pw_hash) then return jsonb_build_object('error', 'BAD_PASSWORD'); end if;
+  update hadir_accounts set pw_hash = crypt(p_new, gen_salt('bf', 10)), updated_at = now() where id = v_id;
+  delete from hadir_logins where account_id = v_id and token_hash <> hadir__sha(p_token);
+  return jsonb_build_object('ok', true);
+end $$;
+
+create or replace function public.hadir_new_recovery(p_token text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_key text := hadir__new_recovery();
+  a hadir_accounts;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  select * into a from hadir_accounts where id = v_id;
+  if a.pw_hash <> crypt(coalesce(p_password, ''), a.pw_hash) then return jsonb_build_object('error', 'BAD_PASSWORD'); end if;
+  update hadir_accounts set rec_hash = crypt(hadir__norm_key(v_key), gen_salt('bf', 10)), updated_at = now() where id = v_id;
+  return jsonb_build_object('recoveryKey', v_key);
+end $$;
+
+create or replace function public.hadir_delete_account(p_token text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  a hadir_accounts;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  select * into a from hadir_accounts where id = v_id;
+  if a.pw_hash <> crypt(coalesce(p_password, ''), a.pw_hash) then return jsonb_build_object('error', 'BAD_PASSWORD'); end if;
+  delete from hadir_accounts where id = v_id;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- documents changed since a revision
+create or replace function public.hadir_pull(p_token text, p_since bigint default 0) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_docs jsonb;
+  v_n int;
+  v_max bigint;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  select coalesce(jsonb_agg(jsonb_build_object('key', d.key, 'data', d.data, 'rev', d.rev, 'deleted', d.deleted) order by d.rev), '[]'::jsonb),
+         count(*), max(d.rev)
+    into v_docs, v_n, v_max
+  from (select * from hadir_docs where account_id = v_id and rev > coalesce(p_since, 0) order by rev limit 500) d;
+  return jsonb_build_object('docs', v_docs, 'rev', coalesce(v_max, p_since, 0), 'more', v_n >= 500, 'now', hadir__ms());
+end $$;
+
+-- save documents; a document changed elsewhere since `base` comes back as a conflict to merge
+create or replace function public.hadir_push(p_token text, p_docs jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_out jsonb := '[]'::jsonb;
+  d jsonb;
+  cur hadir_docs;
+  v_key text;
+  v_base bigint;
+  v_rev bigint;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if jsonb_typeof(p_docs) <> 'array' or jsonb_array_length(p_docs) > 200 then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  perform 1 from hadir_accounts where id = v_id for update; -- one writer at a time per teacher
+  for d in select * from jsonb_array_elements(p_docs) loop
+    v_key := d ->> 'key';
+    v_base := coalesce((d ->> 'base')::bigint, 0);
+    if v_key is null or v_key !~ '^(acct|(sec|stu|ses):[A-Za-z0-9_-]{4,40})$' or jsonb_typeof(d -> 'data') <> 'object'
+       or octet_length((d -> 'data')::text) > 262144 then
+      v_out := v_out || jsonb_build_array(jsonb_build_object('key', v_key, 'error', 'BAD_INPUT'));
+      continue;
+    end if;
+    select * into cur from hadir_docs where account_id = v_id and key = v_key;
+    if (cur.key is null and v_base = 0) or (cur.key is not null and cur.rev = v_base) then
+      v_rev := nextval('hadir_rev_seq');
+      insert into hadir_docs (account_id, key, data, rev, deleted, updated_at)
+      values (v_id, v_key, d -> 'data', v_rev, coalesce((d ->> 'deleted')::boolean, false), now())
+      on conflict (account_id, key) do update set data = excluded.data, rev = excluded.rev, deleted = excluded.deleted, updated_at = now();
+      v_out := v_out || jsonb_build_array(jsonb_build_object('key', v_key, 'ok', true, 'rev', v_rev));
+    else
+      v_out := v_out || jsonb_build_array(jsonb_build_object('key', v_key, 'conflict', true, 'rev', coalesce(cur.rev, 0), 'data', cur.data, 'deleted', coalesce(cur.deleted, false)));
+    end if;
+  end loop;
+  return jsonb_build_object('results', v_out, 'now', hadir__ms());
+end $$;
+
+-- a student's phone sends a scan (or a chosen name); the teacher's browser decides
+create or replace function public.hadir_submit(p_code text, p_sid text, p_kind text, p_body jsonb, p_device text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_acc uuid;
+  v_id bigint;
+  v_receipt text := encode(gen_random_bytes(8), 'hex');
+begin
+  if p_code !~ '^[A-Za-z0-9]{8}$' or p_sid !~ '^[A-Za-z0-9]{6,16}$' or p_kind not in ('scan', 'claim')
+     or p_device !~ '^[A-Za-z0-9_-]{8,64}$' or jsonb_typeof(p_body) <> 'object' or octet_length(p_body::text) > 4000 then
+    return jsonb_build_object('error', 'BAD_REQUEST');
+  end if;
+  select id into v_acc from hadir_accounts where code = p_code;
+  if v_acc is null then return jsonb_build_object('error', 'UNKNOWN'); end if;
+  if (select count(*) from hadir_scans where account_id = v_acc and device = p_device and received_at > now() - interval '1 minute') >= 20 then
+    return jsonb_build_object('error', 'RATE');
+  end if;
+  if (select count(*) from hadir_scans where account_id = v_acc and result is null) >= 3000 then
+    return jsonb_build_object('error', 'FULL');
+  end if;
+  insert into hadir_scans (account_id, sid, kind, body, device, receipt)
+  values (v_acc, p_sid, p_kind, p_body - 'ch' - 'ip', p_device, v_receipt)
+  returning id into v_id;
+  return jsonb_build_object('id', v_id, 'receipt', v_receipt, 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_result(p_id bigint, p_receipt text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare s hadir_scans;
+begin
+  select * into s from hadir_scans where id = p_id and receipt = coalesce(p_receipt, '');
+  if s.id is null then return jsonb_build_object('error', 'NOT_FOUND'); end if;
+  if s.result is null then return jsonb_build_object('done', false, 'now', hadir__ms()); end if;
+  return jsonb_build_object('done', true, 'result', s.result, 'now', hadir__ms());
+end $$;
+
+-- scans waiting for the teacher's decision
+drop function if exists public.hadir_inbox(text, int);
+create or replace function public.hadir_inbox(p_token text, p_limit int default 200, p_skip bigint[] default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_items jsonb;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if random() < 0.02 then
+    delete from hadir_scans where received_at < now() - interval '45 days' or (result is not null and result_at < now() - interval '3 days');
+    delete from hadir_rate where window_start < now() - interval '1 day';
+  end if;
+  select coalesce(jsonb_agg(jsonb_build_object('id', s.id, 'sid', s.sid, 'kind', s.kind, 'body', s.body, 'ch', 'web', 'receivedAt', hadir__ms(s.received_at)) order by s.id), '[]'::jsonb)
+    into v_items
+  from (select * from hadir_scans where account_id = v_id and result is null
+          and (p_skip is null or not (id = any(p_skip[1:2000])))  -- scans the teacher's page set aside for now
+        order by id limit least(greatest(coalesce(p_limit, 200), 1), 500)) s;
+  return jsonb_build_object('items', v_items, 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_resolve(p_token text, p_results jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  r jsonb;
+  v_n int := 0;
+  v_c int;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if jsonb_typeof(p_results) <> 'array' then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  for r in select * from jsonb_array_elements(p_results) loop
+    update hadir_scans set result = r -> 'result', result_at = now()
+    where account_id = v_id and id = (r ->> 'id')::bigint and result is null and jsonb_typeof(r -> 'result') = 'object';
+    get diagnostics v_c = row_count;
+    v_n := v_n + v_c;
+  end loop;
+  return jsonb_build_object('n', v_n);
+end $$;
+
+-- ---------------------------------------------------------------- permissions
+do $$
+declare f record;
+begin
+  for f in
+    select p.oid::regprocedure as sig, p.proname
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname like 'hadir\_%'
+  loop
+    execute format('revoke all on function %s from public, anon, authenticated', f.sig);
+    if f.proname not like 'hadir\_\_%' then
+      execute format('grant execute on function %s to anon, authenticated', f.sig);
+    end if;
+  end loop;
+end $$;
+
+notify pgrst, 'reload schema';
