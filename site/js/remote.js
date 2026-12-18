@@ -39,7 +39,8 @@ export class Remote {
   constructor({ id, kind, url, key }) {
     this.id = id;
     this.kind = kind;
-    this.url = String(url || '').replace(/\/+$/, '');
+    // يقبل رابط المشروع حتى لو نُسخ معه /rest/v1/
+    this.url = String(url || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
     this.key = key || '';
     this.online = null;
   }

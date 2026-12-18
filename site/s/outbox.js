@@ -102,7 +102,7 @@
   function configFrom(c, pageUrl) {
     c = c || {};
     if (c.local) return { local: true, api: new URL('../api/rpc/', pageUrl).href };
-    if (c.supabaseUrl && c.supabaseKey) return { local: false, url: String(c.supabaseUrl).replace(/\/+$/, ''), key: String(c.supabaseKey) };
+    if (c.supabaseUrl && c.supabaseKey) return { local: false, url: String(c.supabaseUrl).trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, ''), key: String(c.supabaseKey) };
     return null;
   }
 
