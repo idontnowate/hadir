@@ -20,6 +20,8 @@
 
 1. أنشئ مشروعاً مجانياً على [supabase.com](https://supabase.com)، أو استخدم مشروعاً موجوداً: النظام لا يمس أي جداول أخرى.
 2. افتح **SQL Editor ← New query**، والصق محتوى الملف `supabase/hadir.sql` كاملاً، ثم اضغط **Run**.
+   - إذا ظهرت نافذة تحذير (Potential issue detected… destructive operation) فاضغط **Run this query**. سبب التحذير أوامر حذف داخل دوال النظام نفسه، تنظّف جداوله فقط.
+   - يجب أن تظهر في الأسفل رسالة **Success. No rows returned**. إذا ظهر خطأ باللون الأحمر فلم يُنفَّذ أي جزء من الملف.
    - يمكن تشغيله أكثر من مرة بأمان، وكذلك عند تحديث النظام.
 3. من **Project Settings ← API Keys** انسخ:
    - **Project URL** (مثل `https://abcd.supabase.co`).
