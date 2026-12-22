@@ -130,6 +130,31 @@ begin
   return n <= p_max;
 end $$;
 
+-- true when the bucket is already full; counts nothing
+create or replace function public.hadir__full(p_bucket text, p_max int, p_window interval) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select exists (select 1 from hadir_rate where bucket = p_bucket and window_start >= now() - p_window and hits >= p_max)
+$$;
+
+-- exam numbers and phone numbers in the form they are compared in
+-- (the same rules as examKey / phoneKey in site/js/core/arabic.js and local/server.py)
+create or replace function public.hadir__exam_key(t text) returns text
+language sql immutable as $$
+  select lower(regexp_replace(
+    translate(coalesce(t, ''), '٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'),
+    '[[:space:]\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u2066-\u2069\u3000\u061c\ufeff_./\\-]', '', 'g'))
+$$;
+
+create or replace function public.hadir__phone_key(t text) returns text
+language sql immutable as $$
+  select case when length(d) >= 7 then right(d, 10) else '' end
+  from (select regexp_replace(translate(coalesce(t, ''), '٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'), '[^0-9]', '', 'g') as d) x
+$$;
+
+-- students by exam number, for the sign-in of the student page
+create index if not exists hadir_docs_exam on public.hadir_docs (public.hadir__exam_key(data ->> 'studentNo'))
+  where key like 'stu:%' and not deleted;
+
 create or replace function public.hadir__account_json(a public.hadir_accounts) returns jsonb
 language sql stable as $$
   select jsonb_build_object('id', a.id, 'username', a.username, 'displayName', a.display_name, 'subject', a.subject, 'code', a.code, 'createdAt', hadir__ms(a.created_at))
@@ -401,7 +426,7 @@ begin
   return jsonb_build_object('results', v_out, 'now', hadir__ms());
 end $$;
 
--- a student's phone sends a scan (or a chosen name); the teacher's browser decides
+-- a student's phone sends a scan; the teacher's browser decides ('claim' came from student pages before the sign-in)
 create or replace function public.hadir_submit(p_code text, p_sid text, p_kind text, p_body jsonb, p_device text) returns jsonb
 language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
 declare
@@ -475,6 +500,50 @@ begin
     v_n := v_n + v_c;
   end loop;
   return jsonb_build_object('n', v_n);
+end $$;
+
+-- the student page signs in with the exam number and phone number of the deanship list a teacher added.
+-- It only shows the student their name and catches typing mistakes: each scan is checked again by the
+-- teacher's browser against the list of that lecture's section.
+create or replace function public.hadir_student_login(p_exam text, p_phone text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_ex text := hadir__exam_key(left(coalesce(p_exam, ''), 80));
+  v_ph text := hadir__phone_key(left(coalesce(p_phone, ''), 40));
+  v_ip text := hadir__client_ip();
+  v_found boolean := false;
+  v_hit jsonb;
+  v_open jsonb;
+  d jsonb;
+begin
+  if v_ex = '' or length(v_ex) > 40 then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  -- a whole class can share one address (the college network, or the phone company's), so the address
+  -- limit is wide; wrong numbers from one address, and tries on one exam number, are limited more tightly
+  if hadir__full('slogin-bad:' || v_ip, 60, interval '10 minutes')
+     or not hadir__hit('slogin:' || v_ip, 600, interval '10 minutes')
+     or not hadir__hit('slogin-exam:' || v_ex, 15, interval '10 minutes')
+     or not hadir__hit('slogin:all', 30000, interval '1 hour') then
+    return jsonb_build_object('error', 'RATE');
+  end if;
+  for d in
+    select data from hadir_docs
+    where key like 'stu:%' and not deleted and hadir__exam_key(data ->> 'studentNo') = v_ex
+    order by updated_at desc
+    limit 200
+  loop
+    v_found := true;
+    if v_ph <> '' and hadir__phone_key(d ->> 'phone') = v_ph then v_hit := d; exit; end if;
+    if v_open is null and hadir__phone_key(d ->> 'phone') = '' then v_open := d; end if;
+  end loop;
+  -- phoneListed false: the teacher's list has no phone for this exam number, so the number alone signed in
+  if v_hit is not null then
+    return jsonb_build_object('ok', true, 'name', v_hit ->> 'name', 'exam', v_hit ->> 'studentNo', 'phoneListed', true, 'now', hadir__ms());
+  end if;
+  if v_open is not null then
+    return jsonb_build_object('ok', true, 'name', v_open ->> 'name', 'exam', v_open ->> 'studentNo', 'phoneListed', false, 'now', hadir__ms());
+  end if;
+  perform hadir__hit('slogin-bad:' || v_ip, 1000000, interval '10 minutes');
+  return jsonb_build_object('error', case when v_found then 'BAD_PHONE' else 'NO_EXAM' end);
 end $$;
 
 -- ---------------------------------------------------------------- permissions

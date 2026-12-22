@@ -1,7 +1,8 @@
 /*
  * حاضر — صفحة الطالب.
- * يمسح الطالب الرمز المتغير على شاشة الأستاذ (من داخل الصفحة أو بكاميرا الهاتف)، فيُرسل المسح إلى الخادم
- * ويقرر جهاز الأستاذ قبوله. إذا لم يتوفر اتصال يُحفظ المسح في الهاتف ويُرسل تلقائياً لاحقاً.
+ * يسجّل الطالب دخوله مرة واحدة بالرقم الامتحاني ورقم الهاتف (كما في قائمة العمادة لدى الأستاذ)، ثم يمسح الرمز
+ * المتغير على شاشة الأستاذ (من داخل الصفحة أو بكاميرا الهاتف)، فيُرسل المسح إلى الخادم ويقرر جهاز الأستاذ قبوله.
+ * إذا لم يتوفر اتصال يُحفظ المسح في الهاتف ويُرسل تلقائياً لاحقاً.
  */
 (function () {
   'use strict';
@@ -21,14 +22,14 @@
 
   var items = [];
   var dev = '';
-  var profile = {};
-  var hints = {};
+  // {exam, phone, name, verified, phoneListed, at, problem}: the student signed in on this phone
+  var login = null;
+  var verifying = null;
   var view = 'boot';
   var scanner = null;
   var busy = false;
   var flushing = null;
   var flushTimer = null;
-  var pick = null;
   var sheet = { open: false, busy: false, actions: [] };
   var installPrompt = null;
 
@@ -133,35 +134,181 @@
     var tips = LOCAL
       ? [
         'اتصل بشبكة الواي فاي الخاصة بالقاعة، أو بنقطة الاتصال التي يحددها الأستاذ. لا تحتاج إلى إنترنت.',
+        'سجّل دخولك مرة واحدة بالرقم الامتحاني ورقم الهاتف كما هما في سجلات عمادة الكلية.',
         'افتح تطبيق الكاميرا في هاتفك ووجّهه نحو رمز الحضور على الشاشة، ثم اضغط الرابط الذي يظهر.',
         'الرمز يتغير كل ثانيتين، لذلك صورة الرمز لا تنفع. امسح الرمز الظاهر أمامك مباشرة.',
-        'في أول مرة اختر اسمك من قائمة الشعبة، فيرتبط هاتفك باسمك لدى الأستاذ.',
+        'عند أول تسجيل لدى كل أستاذ يرتبط حسابك بهاتفك هذا، فسجّل حضورك دائماً من هاتفك.',
       ]
       : [
+        'سجّل دخولك مرة واحدة بالرقم الامتحاني ورقم الهاتف كما هما في سجلات عمادة الكلية.',
         'أضف هذه الصفحة إلى الشاشة الرئيسية لهاتفك لتفتحها بسرعة وتعمل حتى بدون إنترنت.',
         'عندما يعرض الأستاذ رمز الحضور اضغط «امسح رمز الحضور» ووجّه الكاميرا نحو الشاشة، أو امسح الرمز بتطبيق الكاميرا في هاتفك.',
         'الرمز يتغير كل ثانيتين، لذلك صورة الرمز لا تنفع. امسح الرمز الظاهر أمامك مباشرة.',
-        'في أول مرة لدى كل أستاذ اختر اسمك من قائمة الشعبة، فيرتبط هاتفك باسمك.',
+        'عند أول تسجيل لدى كل أستاذ يرتبط حسابك بهاتفك هذا، فسجّل حضورك دائماً من هاتفك.',
         'إذا لم يتوفر إنترنت يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال. يفضّل أن يكون ذلك قبل نهاية المحاضرة.',
       ];
     openSheet({ tone: 'info', icon: 'book', title: 'طريقة تسجيل الحضور', tips: tips, actions: [{ label: 'فهمت', cls: 'primary', close: true }] });
   }
 
   function openProfile() {
+    if (!login) return showLogin();
     openSheet({
       tone: 'info',
       icon: 'user',
-      title: profile.name || 'الطالب',
-      details: [['رمز هذا الهاتف', dev.slice(1, 7).toUpperCase()]],
+      title: login.name || 'الطالب',
+      text: login.verified ? '' : 'لم يتم التحقق من بياناتك بعد. سيتم ذلك تلقائياً عند الاتصال.',
+      details: [['الرقم الامتحاني', login.exam], ['رقم الهاتف', login.phone], ['رمز هذا الهاتف', dev.slice(1, 7).toUpperCase()]],
       tips: [
-        'عند أول تسجيل لدى أي أستاذ يرتبط اسمك بهذا الهاتف. إذا غيّرت هاتفك أو مسحت بيانات المتصفح، اطلب من الأستاذ إلغاء ربط الهاتف القديم.',
+        'عند أول تسجيل لدى كل أستاذ يرتبط حسابك بهذا الهاتف. إذا غيّرت هاتفك أو مسحت بيانات المتصفح، اطلب من الأستاذ إلغاء ربط الهاتف القديم.',
         'لا تمسح بيانات هذا الموقع من المتصفح، ففيها رمز هاتفك وتسجيلاتك المحفوظة.',
       ],
       actions: [
+        { label: 'تعديل بيانات الدخول', icon: 'pencil', onClick: function () { showLogin(login); } },
         { label: 'طريقة الاستخدام', icon: 'help', onClick: openHelp },
+        { label: 'تسجيل الخروج', icon: 'x', cls: 'ghost danger', onClick: confirmLogout },
         { label: 'إغلاق', cls: 'primary', close: true },
       ],
     });
+  }
+
+  function confirmLogout() {
+    openSheet({
+      tone: 'info',
+      icon: 'user',
+      title: 'تسجيل الخروج',
+      text: 'ستحتاج إلى إدخال الرقم الامتحاني ورقم الهاتف مرة أخرى. يبقى سجل حضورك في هذا الهاتف.',
+      actions: [
+        { label: 'تسجيل الخروج', cls: 'primary', onClick: function () {
+          closeSheet();
+          login = null;
+          O.setMeta('login', null).catch(function () {});
+          showLogin();
+        } },
+        { label: 'رجوع', close: true },
+      ],
+    });
+  }
+
+  // ------------------------------------------------------------------ sign-in
+
+  var LOGIN_ERRORS = {
+    NO_EXAM: 'الرقم الامتحاني غير موجود في قوائم الأساتذة. تأكد من الرقم، وإذا كان صحيحاً فراجع أستاذ المادة ليضيفك إلى قائمة شعبتك.',
+    BAD_PHONE: 'رقم الهاتف لا يطابق المسجّل مع هذا الرقم الامتحاني. اكتب رقم الهاتف الذي سجّلته في عمادة الكلية.',
+    BAD_INPUT: 'اكتب الرقم الامتحاني.',
+    RATE: 'محاولات كثيرة. انتظر بضع دقائق ثم حاول مرة أخرى.',
+  };
+
+  function heldItems() { return items.filter(function (i) { return i.status === 'held'; }); }
+
+  /** The sign-in screen; `prefill` keeps what the student typed before (to correct a mistake). */
+  function showLogin(prefill) {
+    closeSheet();
+    stopScanner();
+    $('login-exam').value = (prefill && prefill.exam) || '';
+    $('login-phone').value = (prefill && prefill.phone) || '';
+    $('login-error').textContent = prefill && prefill.problem ? LOGIN_ERRORS[prefill.problem] || '' : '';
+    $('login-held').hidden = !heldItems().length;
+    $('login-cancel').hidden = !login;
+    setLoginBusy(false);
+    show('login');
+  }
+
+  function setLoginBusy(on) {
+    var b = $('login-btn');
+    b.disabled = on;
+    b.innerHTML = on ? '<span class="spinner"></span> جارٍ التحقق…' : 'دخول';
+  }
+
+  function submitLogin(e) {
+    if (e) e.preventDefault();
+    if ($('login-btn').disabled) return;
+    var exam = O.cleanExam($('login-exam').value);
+    var phone = O.cleanExam($('login-phone').value);
+    var errEl = $('login-error');
+    if (!exam) { errEl.textContent = 'اكتب رقمك الامتحاني.'; return $('login-exam').focus(); }
+    if (!O.phoneKey(phone)) { errEl.textContent = 'اكتب رقم هاتفك كاملاً، مثل 07701234567.'; return $('login-phone').focus(); }
+    errEl.textContent = '';
+    setLoginBusy(true);
+    O.studentLogin(CFG, exam, phone).then(function (r) {
+      return { exam: r.exam || exam, phone: phone, name: r.name || '', verified: true, phoneListed: r.phoneListed !== false, at: Date.now() };
+    }, function (e2) {
+      if (LOGIN_ERRORS[e2.code]) { errEl.textContent = LOGIN_ERRORS[e2.code]; buzz('bad'); return null; }
+      // no connection (or a server not updated yet): keep the numbers; they are checked when the connection returns,
+      // and every scan is checked by the teacher's device anyway
+      return { exam: exam, phone: phone, name: '', verified: false, at: Date.now() };
+    }).then(function (who) {
+      setLoginBusy(false);
+      if (!who) return null;
+      return signedIn(who);
+    }).catch(function (e3) {
+      console.error(e3);
+      setLoginBusy(false);
+      errEl.textContent = 'حدث خطأ غير متوقع، حاول مرة أخرى.';
+    });
+  }
+
+  function signedIn(who) {
+    login = who;
+    return O.setMeta('login', login).catch(function () {}).then(function () {
+      buzz('ok');
+      show('home');
+      var held = heldItems();
+      if (held.length) return sendHeld(held);
+      if (!login.verified) toast(LOCAL ? 'تم حفظ بياناتك. سيتم التحقق منها عند الاتصال بشبكة القاعة' : 'تم حفظ بياناتك. سيتم التحقق منها عند الاتصال بالإنترنت', 'info');
+      else toast('أهلاً ' + (login.name || '') + '، يمكنك الآن تسجيل حضورك', 'ok');
+      return null;
+    });
+  }
+
+  /** Scans made before signing in (a code opened from the camera app): send them now as saved scans. */
+  function sendHeld(held) {
+    held.forEach(function (it) {
+      it.ex = O.cleanExam(login.exam);
+      it.ph = O.phoneKey(login.phone);
+      it.status = 'queued';
+    });
+    var last = held[0];
+    return Promise.all(held.map(saveItem)).then(function () {
+      busy = true;
+      openSheet({ busy: true, title: 'جارٍ تسجيل حضورك…', text: 'يتم إرسال المسح المحفوظ' });
+      return O.flush();
+    }).then(function () { return O.allItems(); }).then(function (list) {
+      items = list;
+      var it = items.find(function (i) { return i.id === last.id; }) || last;
+      if (it.status === 'queued') {
+        renderHome();
+        scheduleFlush();
+        return showQueued(it, true);
+      }
+      if (it.status !== 'sent') { renderHome(); return showResult(it, it.status === 'failed' ? { ok: false, code: it.code, message: it.message } : { ok: true, result: it.result, message: it.message, student: { name: it.studentName } }); }
+      openSheet({ busy: true, title: 'جارٍ تسجيل حضورك…', text: 'بانتظار تأكيد جهاز الأستاذ' });
+      return waitAnswer(it, 20000).then(function (w) {
+        if (w.timeout) { renderHome(); scheduleFlush(); return showWaiting(it); }
+        return finish(it, w.res, { online: false });
+      });
+    }).catch(function (e) {
+      console.error(e);
+      closeSheet();
+    }).then(function () {
+      busy = false;
+      renderHome();
+    });
+  }
+
+  /** Check numbers saved without a connection; a wrong one is shown on the home screen. */
+  function verifyLogin() {
+    if (!login || login.verified || verifying || !CFG) return verifying;
+    var mine = login;
+    verifying = O.studentLogin(CFG, mine.exam, mine.phone).then(function (r) {
+      if (login !== mine) return;
+      login = Object.assign({}, mine, { exam: r.exam || mine.exam, name: r.name || '', verified: true, phoneListed: r.phoneListed !== false, problem: null });
+      return O.setMeta('login', login).then(function () { if (view === 'home') renderHome(); });
+    }, function (e) {
+      if (login !== mine || (e.code !== 'NO_EXAM' && e.code !== 'BAD_PHONE')) return;
+      login = Object.assign({}, mine, { problem: e.code });
+      return O.setMeta('login', login).then(function () { if (view === 'home') renderHome(); });
+    }).catch(function () {}).then(function () { verifying = null; });
+    return verifying;
   }
 
   // ------------------------------------------------------------------ install (add to home screen)
@@ -195,7 +342,7 @@
     sent: { cls: 'pending', label: 'بانتظار الرد', icon: 'hourglass' },
     sending: { cls: 'queued', label: 'جارٍ الإرسال', icon: 'send' },
     queued: { cls: 'queued', label: 'بانتظار الإرسال', icon: 'wifiOff' },
-    select: { cls: 'queued', label: 'اختر اسمك', icon: 'user' },
+    held: { cls: 'queued', label: 'بانتظار تسجيل الدخول', icon: 'user' },
     failed: { cls: 'bad', label: 'لم يُقبل', icon: 'circleX' },
   };
 
@@ -208,7 +355,7 @@
     var st = statusOf(it);
     var title = it.subject || 'محاضرة';
     var sub = [it.teacher, it.section].filter(Boolean).join(' · ')
-      || (it.status === 'queued' ? 'لم يُرسل بعد' : it.status === 'sent' ? 'وصل وينتظر رد جهاز الأستاذ' : '');
+      || (it.status === 'queued' || it.status === 'held' ? 'لم يُرسل بعد' : it.status === 'sent' ? 'وصل وينتظر رد جهاز الأستاذ' : '');
     return '<li><button class="h-item" data-id="' + esc(it.id) + '">'
       + '<span class="h-ic ' + st.cls + '">' + icon(st.icon) + '</span>'
       + '<span class="h-main"><b>' + esc(title) + '</b><small>' + esc(sub) + '</small><small class="muted">' + esc(when(it.scannedAt)) + '</small></span>'
@@ -217,16 +364,23 @@
   }
 
   function renderHome() {
-    $('btn-profile').hidden = !profile.name;
-    if (profile.name) {
-      $('me-name').textContent = profile.name;
-      $('me-initials').textContent = initials(profile.name);
+    $('btn-profile').hidden = !login;
+    if (login) {
+      $('me-name').textContent = login.name || 'الرقم الامتحاني ' + login.exam;
+      $('me-sub').textContent = login.name ? 'الرقم الامتحاني ' + login.exam : 'لم يتم التحقق من بياناتك بعد';
+      if (login.name) $('me-initials').textContent = initials(login.name);
+      else $('me-initials').innerHTML = icon('user');
+    }
+    $('check-card').hidden = !(login && login.problem);
+    if (login && login.problem) {
+      $('check-text').textContent = login.problem === 'BAD_PHONE'
+        ? 'رقم الهاتف ' + login.phone + ' لا يطابق المسجّل مع رقمك الامتحاني ' + login.exam + ' لدى الأساتذة.'
+        : 'الرقم الامتحاني ' + login.exam + ' غير موجود في قوائم الأساتذة. تأكد من الرقم، أو راجع أستاذ المادة ليضيفك.';
     }
     $('scan-tip').textContent = LOCAL
       ? 'افتح تطبيق الكاميرا في هاتفك ووجّهه نحو الرمز الظاهر على شاشة الأستاذ وأنت متصل بشبكة القاعة'
       : 'وجّه الكاميرا نحو الرمز الظاهر على شاشة الأستاذ. يعمل حتى بدون إنترنت';
     var queued = items.filter(function (i) { return i.status === 'queued'; });
-    var select = items.filter(function (i) { return i.status === 'select'; });
 
     $('queue-card').hidden = !queued.length;
     $('queue-title').textContent = count(queued.length, ['تسجيل واحد محفوظ بدون اتصال', 'تسجيلان محفوظان بدون اتصال', 'تسجيلات محفوظة بدون اتصال', 'تسجيلاً محفوظاً بدون اتصال']);
@@ -237,12 +391,6 @@
     syncBtn.disabled = !!flushing;
     syncBtn.innerHTML = flushing ? '<span class="spinner"></span> جارٍ الإرسال…' : icon('send') + ' إرسال الآن';
 
-    $('select-card').hidden = !select.length;
-    if (select.length) {
-      var it = select[0];
-      $('select-text').textContent = 'لم يتعرف جهاز الأستاذ على اسمك' + (it.subject ? ' في محاضرة ' + it.subject : '') + '. اختر اسمك من القائمة لإكمال التسجيل.';
-      $('btn-select').dataset.id = it.id;
-    }
     renderInstall();
     $('history-count').textContent = items.length ? String(items.length) : '';
     $('history').innerHTML = items.length
@@ -263,7 +411,7 @@
   function openItem(id) {
     var it = items.find(function (i) { return i.id === id; });
     if (!it) return;
-    if (it.status === 'select') return openPick(it);
+    if (it.status === 'held') return showLogin();
     if (it.status === 'queued') return showQueued(it, false);
     if (it.status === 'sent' || it.status === 'sending') return showWaiting(it);
     var st = statusOf(it);
@@ -292,11 +440,10 @@
   // ------------------------------------------------------------------ sending
 
   function saveItem(it) { return O.putItem(it).catch(function () { /* storage full or blocked */ }); }
-  function saveMeta() { return Promise.all([O.setMeta('profile', profile), O.setMeta('hints', hints)]).catch(function () {}); }
 
   /** @returns {Promise<{ok:true}|{offline:true}|{error:object}>} */
   function sendScan(it, queued) {
-    return O.submitScan(CFG, it, { dev: dev, name: profile.name, hint: hints[it.acct] }, queued).then(function () {
+    return O.submitScan(CFG, it, { dev: dev }, queued).then(function () {
       return saveItem(it).then(function () { return { ok: true }; });
     }, function (e) {
       if (O.RETRY[e.code]) return { offline: true, code: e.code };
@@ -345,10 +492,14 @@
       return;
     }
     buzz('bad');
-    var rescan = ['EXPIRED', 'INVALID', 'PAUSED', 'TICKET_EXPIRED', 'TOO_MANY_TRIES', 'UNKNOWN_SESSION', 'NOT_FOUND', 'BAD_REQUEST', 'INTERNAL'].indexOf(res && res.code) >= 0;
+    var code = res && res.code;
+    var rescan = ['EXPIRED', 'INVALID', 'PAUSED', 'UNKNOWN_SESSION', 'NOT_FOUND', 'BAD_REQUEST', 'INTERNAL'].indexOf(code) >= 0;
+    var relogin = ['NOT_LISTED', 'WRONG_PHONE', 'LOGIN_REQUIRED'].indexOf(code) >= 0;
     var actions = rescan
       ? [{ label: 'إعادة المسح', cls: 'primary', icon: 'scan', onClick: function () { closeSheet(); openScanner(); } }, { label: 'إغلاق', close: true }]
-      : [{ label: 'حسناً', cls: 'primary', close: true }];
+      : relogin
+        ? [{ label: 'تعديل بيانات الدخول', cls: 'primary', icon: 'pencil', onClick: function () { showLogin(login); } }, { label: 'إغلاق', close: true }]
+        : [{ label: 'حسناً', cls: 'primary', close: true }];
     openSheet({ tone: 'bad', icon: 'circleX', title: 'لم يتم تسجيل الحضور', text: (res && res.message) || 'تعذّر التسجيل', details: details(it, res), actions: actions });
   }
 
@@ -395,10 +546,15 @@
 
   /** Common end of a send: save, update the screen, show what happened. */
   function finish(it, res, opts) {
-    var o = O.applyResult(it, res, profile, hints);
+    var o = O.applyResult(it, res);
     // scanning again in the same lecture: the history keeps how the first scan was recorded
     if (o === 'done' && res.result === 'already' && opts.before && opts.before.status === 'done' && opts.before.result) it.result = opts.before.result;
-    var p = o === 'done' || o === 'pending' ? saveMeta() : Promise.resolve();
+    // the teacher's list has this student: the name shown at the top (numbers saved without a connection)
+    if ((o === 'done' || o === 'pending') && login && !login.name && res.student && res.student.name) {
+      login = Object.assign({}, login, { name: res.student.name, problem: null });
+      O.setMeta('login', login).catch(function () {});
+    }
+    var p = Promise.resolve();
     if (opts.online && o === 'failed') {
       // a problem with this scan (old code, paused, ...): keep the list as it was
       var idx = items.indexOf(it);
@@ -414,20 +570,35 @@
     }
     return p.then(function () {
       renderHome();
-      if (o === 'select') return openPick(it);
       showResult(it, res);
       if (o === 'done' || o === 'pending') setTimeout(flushNow, 800); // connected: send anything left
       return null;
     });
   }
 
+  /** A code opened before signing in: keep it (with the time it was scanned) and send it after the sign-in. */
+  function holdScan(qr) {
+    var it = items.find(function (i) { return i.acct === qr.acct && i.sid === qr.sid && i.status === 'held'; });
+    if (!it) {
+      it = { id: O.randomId(12), attempts: 0, acct: qr.acct, sid: qr.sid };
+      items.unshift(it);
+    }
+    Object.assign(it, { step: qr.step, tok: qr.tok, scannedAt: Date.now(), status: 'held' });
+    return saveItem(it).then(function () {
+      if (view !== 'login') return showLogin();
+      $('login-held').hidden = false; // keep what the student is typing
+      return null;
+    });
+  }
+
   function checkIn(qr) {
     if (busy) return Promise.resolve();
+    if (!login) return holdScan(qr);
     busy = true;
     buzz('tap');
     show('home');
     openSheet({ busy: true, title: 'جارٍ تسجيل حضورك…', text: 'يتم إرسال المسح' });
-    var fresh = { acct: qr.acct, sid: qr.sid, step: qr.step, tok: qr.tok, scannedAt: Date.now() };
+    var fresh = { acct: qr.acct, sid: qr.sid, step: qr.step, tok: qr.tok, scannedAt: Date.now(), ex: O.cleanExam(login.exam), ph: O.phoneKey(login.phone) };
     var it = items.find(function (i) { return i.acct === qr.acct && i.sid === qr.sid && i.status !== 'failed'; });
     var before = it ? clone(it) : null;
     if (it) {
@@ -497,19 +668,15 @@
         var mine = {};
         items.forEach(function (i) { mine[i.id] = i; });
         items = list.map(function (i) { return r.changed.indexOf(i.id) >= 0 || !mine[i.id] ? i : mine[i.id]; });
-        return Promise.all([O.getMeta('profile'), O.getMeta('hints')]).then(function (m) {
-          profile = m[0] || profile;
-          hints = m[1] || hints;
-          (r.results || []).forEach(function (x) {
-            var it = items.find(function (i) { return i.id === x.id; });
-            if (!it) return;
-            if (x.outcome === 'done') toast('تم تسجيل حضورك' + (it.subject ? ': ' + it.subject : ''), 'ok');
-            if (x.outcome === 'pending') toast('وصل تسجيلك المحفوظ إلى الأستاذ وهو بانتظار موافقته', 'info');
-            if (x.outcome === 'select') toast('اختر اسمك لإكمال التسجيل', 'info');
-            if (x.outcome === 'failed') toast(it.message || 'لم يُقبل التسجيل', 'bad');
-          });
-          return r;
+        (r.results || []).forEach(function (x) {
+          var it = items.find(function (i) { return i.id === x.id; });
+          if (!it) return;
+          if (x.outcome === 'done') toast('تم تسجيل حضورك' + (it.subject ? ': ' + it.subject : ''), 'ok');
+          if (x.outcome === 'pending') toast('وصل تسجيلك المحفوظ إلى الأستاذ وهو بانتظار موافقته', 'info');
+          if (x.outcome === 'failed') toast(it.message || 'لم يُقبل التسجيل', 'bad');
         });
+        if (r.changed.length || r.results.length) verifyLogin();
+        return r;
       });
     }).catch(function (e) {
       console.error('flush', e);
@@ -526,11 +693,9 @@
   /** The service worker sent saved scans in the background: show what changed. */
   function reload(results) {
     if (busy || flushing) return;
-    Promise.all([O.allItems(), O.getMeta('profile'), O.getMeta('hints')]).then(function (v) {
+    O.allItems().then(function (list) {
       if (busy || flushing) return;
-      items = v[0];
-      profile = v[1] || profile;
-      hints = v[2] || hints;
+      items = list;
       if (results.some(function (x) { return x.outcome === 'done'; })) toast('تم إرسال تسجيلك المحفوظ وقبوله', 'ok');
       if (view === 'home') renderHome();
     }).catch(function () {});
@@ -547,142 +712,6 @@
       }
       if (document.visibilityState === 'visible' && !busy) flushNow();
     }, 8000);
-  }
-
-  // ------------------------------------------------------------------ choosing a name
-
-  var DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06ED\u0640]/g;
-  function normalizeArabic(s) {
-    return String(s || '').normalize('NFKC').replace(DIACRITICS, '')
-      .replace(/[أإآٱ]/g, 'ا').replace(/[ىی]/g, 'ي').replace(/ئ/g, 'ي').replace(/ؤ/g, 'و').replace(/ة/g, 'ه')
-      .replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x0660); })
-      .replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-  }
-  function searchRoster(roster, query) {
-    var q = normalizeArabic(query);
-    if (!q) return roster.slice();
-    var words = q.split(' ');
-    return roster.map(function (r) {
-      var n = normalizeArabic(r.name);
-      if (!words.every(function (w) { return n.indexOf(w) >= 0; })) return null;
-      return { r: r, score: n.indexOf(q) === 0 ? 0 : 1 };
-    }).filter(Boolean).sort(function (a, b) { return a.score - b.score; }).map(function (x) { return x.r; });
-  }
-
-  function openPick(it) {
-    pick = { item: it, query: '' };
-    $('pick-q').value = '';
-    $('pick-sub').textContent = [it.subject, it.section].filter(Boolean).join(' — ');
-    renderPick();
-    closeSheet();
-    show('pick');
-  }
-
-  function pickRow(r) {
-    return '<li><button class="pick-row" data-sid="' + esc(r.id) + '"' + (r.taken ? ' disabled' : '') + '>'
-      + '<span class="p-av">' + esc(initials(r.name)) + '</span><span class="p-name">' + esc(r.name) + '</span>'
-      + (r.taken ? '<small>مرتبط بهاتف آخر</small>' : icon('chevronLeft')) + '</button></li>';
-  }
-
-  function renderPick() {
-    var it = pick.item;
-    var query = pick.query;
-    var roster = it.roster || [];
-    var sugg = query ? [] : (it.suggestions || []).map(function (id) { return roster.find(function (r) { return r.id === id; }); }).filter(function (r) { return r && !r.taken; });
-    var list = searchRoster(roster, query);
-    $('pick-suggest').innerHTML = sugg.length ? '<h4>هل أنت أحد هؤلاء؟</h4><ul class="pick-list">' + sugg.map(pickRow).join('') + '</ul>' : '';
-    $('pick-all-title').hidden = !!query || !sugg.length;
-    $('pick-list').innerHTML = list.length ? list.map(pickRow).join('') : '<li class="empty"><b>لا يوجد اسم مطابق</b><span>جرّب كتابة الاسم الأول فقط</span></li>';
-  }
-
-  function confirmPick(studentId) {
-    var r = (pick.item.roster || []).find(function (x) { return x.id === studentId; });
-    if (!r || r.taken) return;
-    buzz('tap');
-    openSheet({
-      tone: 'info',
-      icon: 'user',
-      title: 'تأكيد الاسم',
-      text: 'هل أنت «' + r.name + '»؟',
-      tips: ['سيرتبط هذا الهاتف باسمك لدى الأستاذ، ولن يمكن تسجيل طالب آخر منه.', 'اختيار اسم طالب آخر يُعدّ تلاعباً ويظهر للأستاذ.'],
-      actions: [
-        { label: 'نعم، هذا اسمي', cls: 'primary', icon: 'check', onClick: function () { claim(pick.item, r, false); } },
-        { label: 'رجوع', close: true },
-      ],
-    });
-  }
-
-  function claim(it, student, retried) {
-    busy = true;
-    openSheet({ busy: true, title: 'جارٍ تسجيل حضورك…' });
-    var life = (it.selectQueued ? 23 * 60 : 2.5) * 60000;
-    var ticketOk = it.ticket && Date.now() - (it.ticketAt || 0) < life;
-    var attempt = ticketOk
-      ? O.submitClaim(CFG, it, student.id, dev).then(function () {
-        return saveItem(it).then(function () { return waitAnswer(it, 20000); });
-      }, function (e) {
-        return O.RETRY[e.code] ? { offline: true } : { res: { ok: false, code: e.code, message: O.SUBMIT_ERRORS[e.code] || 'تعذّر إرسال التسجيل' } };
-      })
-      : Promise.resolve({ expired: true });
-
-    return attempt.then(function (w) {
-      if (w.timeout) {
-        show('home');
-        scheduleFlush();
-        return showWaiting(it);
-      }
-      if (w.res && w.res.code !== 'TICKET_EXPIRED') {
-        show('home');
-        return finish(it, w.res, { online: false });
-      }
-      if (retried) return offlinePick(it);
-      // the ticket is gone (too slow, or the scan was saved offline): ask again with the saved scan
-      return sendScan(it, true).then(function (r) {
-        if (r.offline) return offlinePick(it);
-        if (r.error) { show('home'); return finish(it, r.error, { online: false }); }
-        return waitAnswer(it, 20000).then(function (w2) {
-          if (w2.timeout) { show('home'); scheduleFlush(); return showWaiting(it); }
-          if (w2.res.code === 'SELECT') {
-            O.applyResult(it, w2.res, profile, hints);
-            return saveItem(it).then(function () {
-              if ((it.roster || []).some(function (x) { return x.id === student.id && !x.taken; })) return claim(it, student, true);
-              return openPick(it);
-            });
-          }
-          show('home');
-          return finish(it, w2.res, { online: false });
-        });
-      });
-    }).catch(function (e) {
-      console.error(e);
-      show('home');
-      toast('حدث خطأ غير متوقع، حاول مرة أخرى', 'bad');
-    }).then(function () { busy = false; });
-  }
-
-  function offlinePick(it) {
-    it.status = 'select';
-    return saveItem(it).then(function () {
-      show('home');
-      openSheet({
-        tone: 'queued',
-        icon: 'wifiOff',
-        title: 'تعذّر الاتصال',
-        text: 'بقي المسح محفوظاً على هاتفك. عند عودة الاتصال اختر اسمك مرة أخرى من بطاقة «اختر اسمك» في الصفحة الرئيسية.',
-        actions: [{ label: 'حسناً', cls: 'primary', close: true }],
-      });
-    });
-  }
-
-  function notInList() {
-    openSheet({
-      tone: 'info',
-      icon: 'alert',
-      title: 'اسمي غير موجود',
-      text: 'إذا لم تجد اسمك في قائمة هذه الشعبة فراجع الأستاذ لإضافته، ثم امسح رمز الحضور مرة أخرى.',
-      tips: ['تأكد أنك تمسح رمز شعبتك الصحيحة (صباحي أو مسائي).'],
-      actions: [{ label: 'حسناً', cls: 'primary', close: true }],
-    });
   }
 
   // ------------------------------------------------------------------ camera
@@ -792,7 +821,10 @@
     $('btn-profile').addEventListener('click', openProfile);
     $('btn-help').addEventListener('click', openHelp);
     $('btn-sync').addEventListener('click', retryNow);
-    $('btn-select').addEventListener('click', function (e) { openItem(e.currentTarget.dataset.id); });
+    $('btn-check').addEventListener('click', function () { showLogin(login); });
+    $('login-form').addEventListener('submit', submitLogin);
+    $('login-cancel').addEventListener('click', function () { show('home'); });
+    $('login-help').addEventListener('click', openHelp);
     $('history').addEventListener('click', function (e) {
       var b = e.target.closest('.h-item');
       if (b) openItem(b.dataset.id);
@@ -800,13 +832,6 @@
     $('scan-close').addEventListener('click', closeScanner);
     $('scan-error-close').addEventListener('click', closeScanner);
     $('zoom-range').addEventListener('input', function (e) { if (scanner) scanner.setZoom(Number(e.target.value)); });
-    $('pick-back').addEventListener('click', function () { show('home'); });
-    $('pick-q').addEventListener('input', function (e) { pick.query = e.target.value; renderPick(); });
-    $('view-pick').addEventListener('click', function (e) {
-      var b = e.target.closest('.pick-row');
-      if (b && !b.disabled) confirmPick(b.dataset.sid);
-    });
-    $('pick-missing').addEventListener('click', notInList);
     $('sheet').addEventListener('click', function (e) {
       if (e.target.id === 'sheet' && !sheet.busy) return closeSheet();
       var b = e.target.closest('[data-act]');
@@ -837,16 +862,16 @@
       var qr = takeHashCode();
       if (qr) checkIn(qr);
     });
-    window.addEventListener('online', function () { flushNow(); });
+    window.addEventListener('online', function () { flushNow(); verifyLogin(); });
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible') flushNow();
+      if (document.visibilityState === 'visible') { flushNow(); verifyLogin(); }
       else if (view === 'scan') closeScanner(); // give the camera back while in the background
     });
     window.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
       if (sheet.open && !sheet.busy) return closeSheet();
       if (view === 'scan') return closeScanner();
-      if (view === 'pick') show('home');
+      if (view === 'login' && login) show('home');
     });
     if ('serviceWorker' in navigator && window.isSecureContext) {
       navigator.serviceWorker.addEventListener('message', function (e) {
@@ -873,20 +898,27 @@
     if (!CFG) return fatal('الموقع غير مهيأ بعد: لم يُربط بقاعدة البيانات. أبلغ الأستاذ.');
     if (!window.indexedDB) return fatal('هذا المتصفح لا يسمح بحفظ البيانات. افتح الصفحة في Chrome أو Safari وأوقف وضع التصفح الخاص.');
     var qr = takeHashCode();
-    Promise.all([O.getMeta('dev'), O.getMeta('profile'), O.getMeta('hints'), O.allItems()]).then(function (v) {
+    Promise.all([O.getMeta('dev'), O.getMeta('login'), O.allItems(), O.getMeta('profile')]).then(function (v) {
       dev = v[0] || '';
-      profile = v[1] || {};
-      hints = v[2] || {};
-      items = v[3] || [];
+      login = v[1] && v[1].exam ? v[1] : null;
+      items = v[2] || [];
       var waits = [O.setMeta('cfg', CFG)];
       if (!dev) {
         dev = O.randomId(24);
         waits.push(O.setMeta('dev', dev));
       }
+      if (v[3]) waits.push(O.setMeta('profile', null), O.setMeta('hints', null)); // the name chosen before the sign-in existed
+      items.forEach(function (i) {
+        if (i.status !== 'select') return;
+        i.status = 'failed';
+        i.message = 'تغيّرت طريقة التسجيل: سجّل دخولك بالرقم الامتحاني ورقم الهاتف ثم امسح رمز الحضور مرة أخرى.';
+        waits.push(saveItem(i));
+      });
       return Promise.all(waits);
     }).then(function () {
       document.body.classList.remove('booting');
-      show('home');
+      if (login) show('home');
+      else showLogin();
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
       registerWorker();
       // scans interrupted by closing the page are sent again
@@ -895,11 +927,12 @@
         i.status = 'queued';
         saveItem(i);
       });
-      if (qr) checkIn(qr).then(function () { flushNow(); scheduleFlush(); });
-      else if (items.some(function (i) { return i.status === 'queued' || i.status === 'sent'; })) {
+      if (qr) checkIn(qr).then(function () { if (login) { flushNow(); scheduleFlush(); } });
+      else if (login && items.some(function (i) { return i.status === 'queued' || i.status === 'sent'; })) {
         flushNow();
         scheduleFlush();
       }
+      verifyLogin();
     }).catch(function (e) {
       console.error(e);
       fatal('تعذّر فتح التخزين في هذا المتصفح. أوقف وضع التصفح الخاص أو جرّب متصفحاً آخر.');
@@ -912,6 +945,7 @@
   window.__hadir = {
     get items() { return items; },
     get dev() { return dev; },
+    get login() { return login; },
     flushNow: flushNow,
     checkIn: function (text) { var qr = O.parseCode(text); return qr ? checkIn(qr) : null; },
   };

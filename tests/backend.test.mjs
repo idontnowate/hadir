@@ -15,9 +15,9 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 let base;
 let proc;
 
-async function rpc(fn, params = {}, url) {
+async function rpc(fn, params = {}, url, headers = {}) {
   const u = url || (BACKEND === 'supabase' ? `${base}/rpc/hadir_${fn}` : `${base}/api/rpc/${fn}`);
-  const r = await fetch(u, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) });
+  const r = await fetch(u, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(params) });
   const j = await r.json();
   if (r.status >= 400 && !j.error) throw new Error(`${fn}: HTTP ${r.status} ${JSON.stringify(j)}`);
   return j;
@@ -157,6 +157,62 @@ test('student scans: submit, inbox, resolve, result, limits', async () => {
   let last;
   for (let i = 0; i < 20; i++) last = await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { i }, p_device: dev });
   assert.equal(last.error, 'RATE');
+});
+
+test('student sign-in: exam number and phone from a teacher list', async () => {
+  const reg = await rpc('register', { p_username: uniq(), p_password: 'secret12', p_display_name: 'أستاذ', p_subject: 'رياضيات' });
+  const n = String(Date.now()).slice(-7) + String(Math.floor(Math.random() * 900) + 100);
+  const ex = (i) => `${n}${i}`;
+  const stu = (i, name, phone, extra = {}) => ({ key: `stu:st${n}${i}`, base: 0, data: { id: `st${n}${i}`, sectionId: 'sec1', name, studentNo: ex(i), phone, devices: {}, ...extra } });
+  const pushed = await rpc('push', { p_token: reg.token, p_docs: [
+    stu(1, 'أحمد علي حسين', '07701110001'),
+    stu(2, 'زينب كريم', ''),
+    stu(3, 'محمد جاسم', '07701110003'),
+    { ...stu(4, 'محذوف', '07701110004'), deleted: true },
+  ] });
+  assert.ok(pushed.results.every((r) => r.ok), JSON.stringify(pushed));
+  // a different address for every run, so the address limits of earlier runs do not count (Supabase reads x-forwarded-for)
+  const ip = () => ({ 'x-forwarded-for': `10.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}` });
+  const me = ip();
+  const login = (exam, phone, h = me) => rpc('student_login', { p_exam: exam, p_phone: phone }, undefined, h);
+
+  // written differently: Arabic digits, +964, spaces, an invisible mark from a copied cell
+  const arabic = ex(1).replace(/\d/g, (d) => '٠١٢٣٤٥٦٧٨٩'[d]);
+  const ok = await login(`\u200f${arabic} `, '+964 770 111 0001');
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.name, 'أحمد علي حسين');
+  assert.equal(ok.exam, ex(1));
+  assert.equal(ok.phoneListed, true);
+  assert.equal((await login(ex(1), '07709999999')).error, 'BAD_PHONE');
+  assert.equal((await login(ex(3), '')).error, 'BAD_PHONE');
+  assert.equal((await login(`${n}99`, '07701110001')).error, 'NO_EXAM');
+  assert.equal((await login(ex(4), '07701110004')).error, 'NO_EXAM', 'a deleted student cannot sign in');
+  assert.equal((await login('  ', '07701110001')).error, 'BAD_INPUT');
+  // no phone in the list: the exam number alone signs in
+  const open = await login(ex(2), '07805555555');
+  assert.equal(open.ok, true);
+  assert.equal(open.name, 'زينب كريم');
+  assert.equal(open.phoneListed, false);
+  // the list changes: the teacher adds the phone
+  const pulled = await rpc('pull', { p_token: reg.token, p_since: 0 });
+  const doc2 = pulled.docs.find((d) => d.key === `stu:st${n}2`);
+  await rpc('push', { p_token: reg.token, p_docs: [{ key: doc2.key, base: doc2.rev, data: { ...doc2.data, phone: '07801112222' } }] });
+  assert.equal((await login(ex(2), '07805555555')).error, 'BAD_PHONE');
+  assert.equal((await login(ex(2), '7801112222')).ok, true);
+
+  // guessing the phone of one exam number is limited
+  let last;
+  for (let i = 0; i < 16; i++) last = await login(ex(3), `0770000${String(i).padStart(4, '0')}`, ip());
+  assert.equal(last.error, 'RATE');
+  // and so are many wrong numbers from one address (the hall server sees all these requests from 127.0.0.1,
+  // so the wrong numbers above count too)
+  const bad = ip();
+  let tries = 0;
+  do { last = await login(`${n}9${tries}`, '07701110001', bad); tries++; } while (last.error === 'NO_EXAM' && tries < 80);
+  assert.equal(last.error, 'RATE');
+  assert.ok(tries > (BACKEND === 'local' ? 30 : 60), `limited after ${tries} tries`);
+  assert.equal((await login(ex(1), '07701110001', bad)).error, 'RATE');
+  if (BACKEND === 'supabase') assert.equal((await login(ex(1), '07701110001', ip())).ok, true, 'other addresses are not affected');
 });
 
 test('linking: same account id and code on both servers, delete account', async () => {

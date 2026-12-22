@@ -29,7 +29,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, unquote
 
-VERSION = '2.0.0'
+VERSION = '2.1.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
 USERNAME_RE = re.compile(r'^[a-z0-9_.\-\u0621-\u064a\u0660-\u0669]{3,32}$')
 CODE_RE = re.compile(r'^[A-Za-z0-9]{8}$')
@@ -41,7 +41,7 @@ UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 KEY_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 PBKDF2_ROUNDS = 200_000
-PUBLIC_FUNCS = {'time', 'submit', 'result'}
+PUBLIC_FUNCS = {'time', 'submit', 'result', 'student_login'}
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -85,6 +85,43 @@ def norm_key(k):
 def new_recovery():
     r = rand(12, KEY_CHARS)
     return '%s-%s-%s' % (r[:4], r[4:8], r[8:])
+
+
+# exam numbers and phone numbers in the form they are compared in
+# (the same rules as examKey / phoneKey in site/js/core/arabic.js and supabase/hadir.sql)
+DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+EXAM_SEP_RE = re.compile('[\\s\\-_/\\\\.\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
+
+
+def exam_key(v):
+    return EXAM_SEP_RE.sub('', str(v or '').translate(DIGITS)).lower()
+
+
+def phone_key(v):
+    d = re.sub(r'[^0-9]', '', str(v or '').translate(DIGITS))
+    return d[-10:] if len(d) >= 7 else ''
+
+
+class Limiter:
+    """Counts attempts per bucket in a time window (memory only; the server is restarted for each lecture day)."""
+
+    def __init__(self):
+        self.b = {}
+
+    def full(self, bucket, limit, window_ms):
+        start, hits = self.b.get(bucket, (0, 0))
+        return start > now_ms() - window_ms and hits >= limit
+
+    def hit(self, bucket, limit, window_ms):
+        t = now_ms()
+        start, hits = self.b.get(bucket, (0, 0))
+        if start <= t - window_ms:
+            start, hits = t, 0
+        hits += 1
+        self.b[bucket] = (start, hits)
+        if len(self.b) > 20000:
+            self.b = {k: v for k, v in self.b.items() if v[0] > t - 3600000}
+        return hits <= limit
 
 
 def clean(text, max_len):
@@ -184,6 +221,8 @@ def account_json(a):
 class Api:
     def __init__(self, store):
         self.s = store
+        self.limits = Limiter()
+        self._students = (None, {})
 
     # -- helpers
     def auth(self, token):
@@ -455,6 +494,44 @@ class Api:
                              (json.dumps(r['result'], ensure_ascii=False), t, acc, int(r.get('id') or 0)))
             n += cur.rowcount
         return {'n': n}
+
+    def students_by_exam(self):
+        """{exam key: [student doc, ...]} of every teacher on this server, rebuilt when the documents change."""
+        row = self.s.one("select (select v from meta where k = 'rev') rev, (select count(*) from docs) n")
+        stamp = (row['rev'], row['n'])
+        if self._students[0] != stamp:
+            index = {}
+            for r in self.s.all("select data from docs where key like 'stu:%' and deleted = 0 order by updated_at desc"):
+                try:
+                    d = json.loads(r['data'])
+                except ValueError:
+                    continue
+                k = exam_key(d.get('studentNo')) if isinstance(d, dict) else ''
+                if k:
+                    index.setdefault(k, []).append(d)
+            self._students = (stamp, index)
+        return self._students[1]
+
+    def fn_student_login(self, p, ctx):
+        """The student page signs in with the exam number and phone of a teacher's list (see hadir_student_login)."""
+        ex = exam_key(str(p.get('p_exam') or '')[:80])
+        ph = phone_key(str(p.get('p_phone') or '')[:40])
+        ip = ctx.get('ip') or '-'
+        if not ex or len(ex) > 40:
+            raise ApiError('BAD_INPUT')
+        lim = self.limits
+        if (lim.full('bad:' + ip, 60, 600000) or not lim.hit('ip:' + ip, 300, 600000)
+                or not lim.hit('exam:' + ex, 15, 600000)):
+            raise ApiError('RATE')
+        found = self.students_by_exam().get(ex, [])
+        hit = next((d for d in found if ph and phone_key(d.get('phone')) == ph), None)
+        if hit:
+            return {'ok': True, 'name': hit.get('name'), 'exam': hit.get('studentNo'), 'phoneListed': True, 'now': now_ms()}
+        open_ = next((d for d in found if not phone_key(d.get('phone'))), None)
+        if open_:
+            return {'ok': True, 'name': open_.get('name'), 'exam': open_.get('studentNo'), 'phoneListed': False, 'now': now_ms()}
+        lim.hit('bad:' + ip, 10 ** 9, 600000)
+        raise ApiError('BAD_PHONE' if found else 'NO_EXAM')
 
     def call(self, name, params, ctx):
         fn = getattr(self, 'fn_' + name, None) if re.match(r'^[a-z_]{2,30}$', name or '') else None

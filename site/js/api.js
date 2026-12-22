@@ -13,7 +13,7 @@ import * as xlsx from './xlsx.js';
 
 const CFG = self.HADIR_CONFIG || {};
 const MODE = CFG.local ? 'local' : 'cloud';
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const cloud = CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
 const local = MODE === 'local' ? new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
 const primary = MODE === 'local' ? local : cloud;
@@ -77,6 +77,7 @@ function studentRow(st, stats) {
     id: st.id,
     name: st.name,
     studentNo: st.studentNo,
+    phone: st.phone || '',
     notes: st.notes,
     sectionId: st.sectionId,
     ...boundInfo(st),
@@ -651,7 +652,7 @@ const METHODS = {
   // ---- students
   'students:add': (p) => {
     const r = td.addStudents(p.sectionId, p.items || []);
-    return { added: r.added.length, skipped: r.skipped };
+    return { added: r.added.length, updated: r.updated.length, skipped: r.skipped };
   },
   'students:update': (p) => studentRow(td.updateStudent(p.id, p.patch || {})),
   'students:delete': (p) => td.deleteStudents(p.ids || []),

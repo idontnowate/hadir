@@ -1,5 +1,6 @@
 /* حاضر - صفحة الأستاذ (موقع يعمل حتى عند انقطاع الإنترنت) */
 import './api.js';
+import { examKey } from './core/arabic.js';
 
 (function () {
   'use strict';
@@ -593,6 +594,15 @@ import './api.js';
     props: { section: Object },
     emits: ['close', 'done'],
     data() { return { tab: 'paste', text: '', items: [], file: '', busy: false }; },
+    computed: {
+      noExam() { return this.items.filter((it) => !examKey(it.studentNo)).length; },
+      noPhone() { return this.items.filter((it) => examKey(it.studentNo) && !it.phone).length; },
+      dupes() {
+        const seen = new Map();
+        for (const it of this.items) { const k = examKey(it.studentNo); if (k) seen.set(k, (seen.get(k) || 0) + 1); }
+        return new Set([...seen].filter(([, n]) => n > 1).map(([k]) => k));
+      },
+    },
     created() { this.parse = debounce(this.parseNow, 250); },
     watch: { text() { this.parse(); } },
     methods: {
@@ -611,12 +621,17 @@ import './api.js';
         const f = await call('students:template');
         if (f) toast('تم تنزيل النموذج', 'ok');
       },
+      isDupe(it) { return this.dupes.has(examKey(it.studentNo)); },
       async save() {
         if (!this.items.length) return;
+        if (this.dupes.size && !(await ask({ title: 'أرقام امتحانية مكررة', message: `في القائمة ${this.dupes.size} رقم امتحاني مكرر (معلَّم بالأحمر). الطالب الثاني صاحب الرقم نفسه لن يُضاف، وتُكمَّل بياناته في الطالب الأول. هل تريد المتابعة؟`, okText: 'متابعة' }))) return;
         this.busy = true;
         try {
           const r = await call('students:add', { sectionId: this.section.id, items: this.items });
-          toast(`تمت إضافة ${r.added} طالب${r.skipped.length ? `، وتجاهل ${r.skipped.length} اسم مكرر` : ''}`, 'ok');
+          const parts = [`تمت إضافة ${r.added} طالب`];
+          if (r.updated) parts.push(`وتحديث بيانات ${r.updated} طالب موجود`);
+          if (r.skipped.length) parts.push(`وتجاهل ${r.skipped.length} موجود مسبقاً`);
+          toast(parts.join('، '), 'ok', 5000);
           this.$emit('done');
         } finally {
           this.busy = false;
@@ -626,21 +641,22 @@ import './api.js';
     },
     template: `
     <modal :title="'إضافة طلاب إلى ' + section.label" wide icon="users" @close="$emit('close')">
+      <div class="banner info" style="margin-bottom:14px"><ic name="info"/><span>أضف قائمة العمادة: <b>الاسم والرقم الامتحاني ورقم الهاتف</b>. يسجّل الطالب دخوله في هاتفه بالرقم الامتحاني ورقم الهاتف، ولا يُقبل حضوره إلا إذا طابقا هذه القائمة.</span></div>
       <div class="tabs" style="padding:0;margin-bottom:16px">
-        <button class="tab" :class="{ active: tab === 'paste' }" @click="switchTab('paste')"><ic name="pencil"/> كتابة أو لصق الأسماء</button>
-        <button class="tab" :class="{ active: tab === 'file' }" @click="switchTab('file')"><ic name="sheet"/> من ملف Excel</button>
+        <button class="tab" :class="{ active: tab === 'paste' }" @click="switchTab('paste')"><ic name="pencil"/> لصق من Excel أو كتابة</button>
+        <button class="tab" :class="{ active: tab === 'file' }" @click="switchTab('file')"><ic name="sheet"/> رفع ملف Excel</button>
       </div>
       <div class="grid-2" style="align-items:start">
         <div>
           <template v-if="tab === 'paste'">
-            <textarea class="input" v-model="text" placeholder="اكتب أو الصق الأسماء، كل اسم في سطر:&#10;أحمد علي حسين&#10;زينب كريم عبد الله&#10;&#10;ويمكن إضافة الرقم الجامعي بعد الاسم مفصولاً بفاصلة أو Tab" style="min-height:300px" autofocus></textarea>
-            <p class="muted small mt-8">يمكنك نسخ عمود الأسماء من Excel أو Word ولصقه هنا مباشرة. الترقيم في أول السطر يُحذف تلقائياً.</p>
+            <textarea class="input" v-model="text" placeholder="انسخ من ملف العمادة أعمدة الاسم والرقم الامتحاني ورقم الهاتف والصقها هنا،&#10;أو اكتب كل طالب في سطر:&#10;أحمد علي حسين 2025001 07701234567&#10;زينب كريم عبد الله 2025002 07801234567" style="min-height:300px" autofocus></textarea>
+            <p class="muted small mt-8">يتعرف النظام على الأعمدة تلقائياً، ويُحذف الترقيم في أول السطر. يمكنك لصق القائمة مرة أخرى لاحقاً: الطالب الموجود لا يتكرر، وتُكمَّل أرقامه الناقصة.</p>
           </template>
           <template v-else>
             <div class="empty" style="border:2px dashed var(--border-2);border-radius:16px">
               <ic name="sheet"/>
               <h4>اختر ملف Excel (xlsx) أو CSV</h4>
-              <p class="small">يتعرف النظام تلقائياً على عمود الأسماء وعمود الرقم الجامعي</p>
+              <p class="small">يتعرف النظام تلقائياً على أعمدة الاسم والرقم الامتحاني ورقم الهاتف</p>
               <button class="btn primary mt-12" @click="pickFile"><ic name="upload"/> اختيار ملف</button>
               <input type="file" ref="file" accept=".xlsx,.xlsm,.csv,.txt,.xls,text/csv,text/plain" hidden @change="fileChosen">
               <p class="small mt-12" v-if="file">الملف: <b>{{ file }}</b></p>
@@ -649,11 +665,21 @@ import './api.js';
           </template>
         </div>
         <div>
-          <div class="row between" style="margin-bottom:8px"><b>المعاينة</b><span class="badge b-present num">{{ items.length }} اسم</span></div>
-          <div class="preview-list" v-if="items.length" style="max-height:330px">
-            <div v-for="(it, i) in items" :key="i"><span class="n num">{{ i + 1 }}</span><span class="grow">{{ it.name }}</span><span class="muted ltr" v-if="it.studentNo">{{ it.studentNo }}</span></div>
+          <div class="row between" style="margin-bottom:8px"><b>المعاينة</b><span class="badge b-present num">{{ items.length }} طالب</span></div>
+          <div class="preview-list" v-if="items.length" style="max-height:300px">
+            <div v-for="(it, i) in items" :key="i">
+              <span class="n num">{{ i + 1 }}</span>
+              <span class="grow">{{ it.name }}</span>
+              <span v-if="!it.studentNo" class="badge b-absent">بلا رقم امتحاني</span>
+              <span v-else class="ltr num" :style="isDupe(it) ? 'color:var(--bad);font-weight:800' : ''" :title="isDupe(it) ? 'رقم مكرر' : 'الرقم الامتحاني'">{{ it.studentNo }}</span>
+              <span v-if="it.phone" class="muted ltr num" title="رقم الهاتف">{{ it.phone }}</span>
+              <span v-else-if="it.studentNo" class="badge b-grey">بلا هاتف</span>
+            </div>
           </div>
-          <div class="empty small" v-else style="border:1px solid var(--border);border-radius:12px">ستظهر الأسماء هنا</div>
+          <div class="empty small" v-else style="border:1px solid var(--border);border-radius:12px">ستظهر القائمة هنا</div>
+          <p class="small mt-8" v-if="noExam" style="color:var(--bad)"><b class="num">{{ noExam }}</b> بلا رقم امتحاني: لن يستطيعوا تسجيل حضورهم حتى تضيف أرقامهم.</p>
+          <p class="small mt-8 muted" v-if="noPhone"><b class="num">{{ noPhone }}</b> بلا رقم هاتف: يدخلون بالرقم الامتحاني وحده، ويبقى كل منهم مرتبطاً بأول هاتف يسجّل منه.</p>
+          <p class="small mt-8" v-if="dupes.size" style="color:var(--bad)"><b class="num">{{ dupes.size }}</b> رقم امتحاني مكرر في القائمة (بالأحمر). تأكد منها قبل الإضافة.</p>
         </div>
       </div>
       <template #foot>
@@ -668,7 +694,10 @@ import './api.js';
     components: { Modal },
     props: { student: Object },
     emits: ['close', 'done'],
-    data() { return { f: { name: this.student.name, studentNo: this.student.studentNo || '', notes: this.student.notes || '', sectionId: this.student.sectionId }, busy: false }; },
+    data() {
+      const st = this.student;
+      return { f: { name: st.name, studentNo: st.studentNo || '', phone: st.phone || '', notes: st.notes || '', sectionId: st.sectionId }, busy: false };
+    },
     computed: { sections() { return S.sections; } },
     methods: {
       async save() {
@@ -697,20 +726,24 @@ import './api.js';
       <div class="col" style="gap:14px">
         <div class="field"><label>الاسم</label><input class="input" v-model="f.name"></div>
         <div class="grid-2">
-          <div class="field"><label>الرقم الجامعي</label><input class="input" v-model="f.studentNo" dir="auto"></div>
+          <div class="field"><label>الرقم الامتحاني</label><input class="input ltr" v-model="f.studentNo" inputmode="numeric" placeholder="مطلوب لتسجيل الحضور"></div>
+          <div class="field"><label>رقم الهاتف</label><input class="input ltr" v-model="f.phone" type="tel" inputmode="tel" placeholder="07XXXXXXXXX"></div>
+        </div>
+        <p class="muted small" style="margin:-6px 0 0">يدخل الطالب صفحة الطالب بهذين الرقمين. إذا تُرك رقم الهاتف فارغاً يكفي الرقم الامتحاني.</p>
+        <div class="grid-2">
           <div class="field"><label>الشعبة</label>
             <select class="input select" v-model="f.sectionId">
               <option v-for="s in sections" :key="s.id" :value="s.id">{{ s.label }}</option>
             </select>
           </div>
+          <div class="field"><label>ملاحظات</label><input class="input" v-model="f.notes"></div>
         </div>
-        <div class="field"><label>ملاحظات</label><input class="input" v-model="f.notes"></div>
         <div class="card card-pad row" style="background:#f8fafc">
           <ic name="phone" style="width:26px;height:26px;color:var(--muted)"/>
           <div class="grow">
             <b>{{ student.deviceBound ? 'مرتبط بهاتف' : 'غير مرتبط بهاتف' }}</b>
-            <div class="muted small" v-if="student.deviceBound">منذ {{ F.dateShort(student.deviceBoundAt) }} · لا يمكن التسجيل باسمه إلا من هذا الهاتف</div>
-            <div class="muted small" v-else>سيرتبط تلقائياً بأول هاتف يسجّل به</div>
+            <div class="muted small" v-if="student.deviceBound">منذ {{ F.dateShort(student.deviceBoundAt) }} · لا يُقبل حضوره إلا من هذا الهاتف</div>
+            <div class="muted small" v-else>سيرتبط تلقائياً بأول هاتف يسجّل منه</div>
           </div>
           <button class="btn sm" v-if="student.deviceBound" @click="resetDevice"><ic name="unlink"/> إلغاء الربط</button>
         </div>
@@ -825,8 +858,9 @@ import './api.js';
       students() {
         if (!this.d) return [];
         const q = this.q.trim();
-        return q ? this.d.students.filter((s) => s.name.includes(q) || (s.studentNo || '').includes(q)) : this.d.students;
+        return q ? this.d.students.filter((s) => s.name.includes(q) || (s.studentNo || '').includes(q) || (s.phone || '').includes(q)) : this.d.students;
       },
+      noExam() { return this.d ? this.d.students.filter((s) => !examKey(s.studentNo)).length : 0; },
       live() { return S.live && S.live.section.id === this.id; },
     },
     created() { this.reload = debounce(this.load, 700); },
@@ -887,28 +921,32 @@ import './api.js';
 
         <template v-if="t === 'students'">
           <div class="toolbar">
-            <input class="input search" style="max-width:340px;height:40px" v-model="q" placeholder="بحث بالاسم أو الرقم">
+            <input class="input search" style="max-width:340px;height:40px" v-model="q" placeholder="بحث بالاسم أو الرقم الامتحاني أو الهاتف">
             <span class="grow"></span>
             <span class="muted small"><ic name="phone"/> مرتبط بهاتف: {{ d.students.filter(s => s.deviceBound).length }}</span>
           </div>
           <div v-if="!d.students.length" class="empty">
             <ic name="users"/><h4>لا يوجد طلاب في هذه الشعبة</h4>
-            <p>أضف الأسماء بالكتابة أو اللصق أو من ملف Excel</p>
+            <p>أضف قائمة العمادة (الاسم والرقم الامتحاني ورقم الهاتف) باللصق أو من ملف Excel</p>
             <button class="btn primary mt-12" @click="modal = 'add'"><ic name="plus"/> إضافة طلاب</button>
           </div>
-          <div class="table-wrap" v-else style="max-height:calc(100vh - 430px)">
+          <div class="banner" v-if="d.students.length && noExam" style="margin:0 0 12px">
+            <ic name="alert"/><span class="grow"><b class="num">{{ noExam }}</b> طالب بلا رقم امتحاني لن يستطيعوا تسجيل حضورهم. أضف أرقامهم من زر التعديل، أو الصق قائمة العمادة من «إضافة طلاب» فتُكمَّل الأرقام الناقصة.</span>
+          </div>
+          <div class="table-wrap" v-if="d.students.length" style="max-height:calc(100vh - 430px)">
             <table class="table">
-              <thead><tr><th style="width:44px">ت</th><th>الاسم</th><th>الرقم</th><th>حضور</th><th>غياب</th><th>نسبة الحضور</th><th>الحالة</th><th>الهاتف</th><th></th></tr></thead>
+              <thead><tr><th style="width:44px">ت</th><th>الاسم</th><th>الرقم الامتحاني</th><th>رقم الهاتف</th><th>حضور</th><th>غياب</th><th>نسبة الحضور</th><th>الحالة</th><th>الربط</th><th></th></tr></thead>
               <tbody>
                 <tr v-for="(st, i) in students" :key="st.id" class="clickable" @click="historyId = st.id">
                   <td class="muted num">{{ i + 1 }}</td>
                   <td class="name-cell">{{ st.name }}</td>
-                  <td class="muted ltr">{{ st.studentNo || '' }}</td>
+                  <td class="ltr num"><span v-if="st.studentNo">{{ st.studentNo }}</span><span v-else class="badge b-absent">لا يوجد</span></td>
+                  <td class="muted ltr num">{{ st.phone || '—' }}</td>
                   <td class="num">{{ st.stats.present + st.stats.late }}</td>
                   <td class="num">{{ st.stats.absent + st.stats.pending }}<span class="muted small" v-if="st.stats.excused"> (+{{ st.stats.excused }} مجاز)</span></td>
                   <td><span class="pct num" :class="pctCls(st.stats)">{{ F.pct(st.stats.attendancePct) }}</span></td>
                   <td><span class="badge" :class="LEVEL[st.stats.level].cls">{{ LEVEL[st.stats.level].label }}</span></td>
-                  <td><span v-if="st.deviceBound" class="badge b-ok" title="مرتبط بهاتف"><ic name="phone"/> مرتبط</span><span v-else class="badge b-grey">—</span></td>
+                  <td><span v-if="st.deviceBound" class="badge b-ok" title="مرتبط بهاتف الطالب"><ic name="phone"/> مرتبط</span><span v-else class="badge b-grey" title="سيرتبط بأول هاتف يسجّل منه">—</span></td>
                   <td @click.stop>
                     <div class="actions">
                       <button class="btn ghost sm icon" title="تعديل" @click="editing = st"><ic name="pencil"/></button>
@@ -1539,13 +1577,13 @@ import './api.js';
         <div class="card step"><div class="n">1</div><b>افتح الموقع</b><p>سجّل الدخول من حاسوب القاعة أو أي جهاز، واعرض الصفحة على الشاشة أو البروجكتر. يمكنك فتح حسابك من أكثر من جهاز وستظهر البيانات نفسها.</p></div>
         <div class="card step"><div class="n">2</div><b>صفحة الطالب</b><p>يفتح الطلاب رابط صفحة الطالب مرة واحدة (بمسح الرمز أدناه) ويضيفونها إلى الشاشة الرئيسية، فتعمل بعدها حتى بدون إنترنت.</p></div>
         <div class="card step"><div class="n">3</div><b>أخذ الحضور</b><p>اختر الشعبة واضغط «أخذ الحضور». يظهر رمز QR يتغير كل ثانيتين.</p></div>
-        <div class="card step"><div class="n">4</div><b>المسح</b><p>يمسح الطالب الرمز من صفحة الطالب أو بكاميرا الهاتف. في أول مرة يختار اسمه من قائمة الشعبة فيرتبط هاتفه به.</p></div>
+        <div class="card step"><div class="n">4</div><b>المسح</b><p>يسجّل الطالب دخوله في صفحة الطالب مرة واحدة بالرقم الامتحاني ورقم الهاتف، ثم يمسح الرمز. يُقبل حضوره إذا طابقا قائمة الشعبة، ويرتبط هاتفه بحسابه.</p></div>
       </div>
       <div class="steps-grid" style="margin-bottom:18px" v-else>
         <div class="card step"><div class="n">1</div><b>شغّل الخادم</b><p>شغّل ملف «Start-Hadir» على الحاسوب واترك نافذته مفتوحة طوال المحاضرة. هذه الصفحة تعمل من الحاسوب نفسه.</p></div>
         <div class="card step"><div class="n">2</div><b>شبكة واحدة</b><p>اربط الحاسوب وهواتف الطلاب بنفس الواي فاي، أو شغّل نقطة اتصال من هاتفك واربط بها الجميع. لا تحتاج رصيد إنترنت.</p></div>
         <div class="card step"><div class="n">3</div><b>أخذ الحضور</b><p>اختر الشعبة واضغط «أخذ الحضور»، واعرض الرمز على البروجكتر.</p></div>
-        <div class="card step"><div class="n">4</div><b>المسح بالكاميرا</b><p>يمسح الطالب الرمز بكاميرا هاتفه فتفتح صفحة التسجيل مباشرة. في أول مرة يختار اسمه من القائمة.</p></div>
+        <div class="card step"><div class="n">4</div><b>المسح بالكاميرا</b><p>يمسح الطالب الرمز بكاميرا هاتفه فتفتح صفحة الطالب. في أول مرة يسجّل دخوله بالرقم الامتحاني ورقم الهاتف كما في قائمة الشعبة.</p></div>
       </div>
 
       <div class="grid-2" style="align-items:start">

@@ -16,6 +16,37 @@
 </head>
 <body class="booting">
 
+  <!-- ============================================================ sign in -->
+  <section id="view-login" class="view" hidden>
+    <div class="login-hero">
+      <img class="login-logo" src="../assets/logo.svg" alt="">
+      <h1>حاضر</h1>
+      <p>تسجيل حضور الطالب</p>
+    </div>
+    <form id="login-form" class="card login-card" novalidate autocomplete="off">
+      <h2>تسجيل الدخول</h2>
+      <p class="login-lead">أدخل رقمك الامتحاني ورقم هاتفك كما هما في سجلات عمادة الكلية. تسجّل الدخول مرة واحدة فقط في هذا الهاتف.</p>
+      <label class="field"><span>الرقم الامتحاني</span>
+        <input id="login-exam" class="input ltr" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="next">
+      </label>
+      <label class="field"><span>رقم الهاتف</span>
+        <input id="login-phone" class="input ltr" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XXXXXXXXX" maxlength="24" enterkeyhint="go">
+      </label>
+      <p id="login-error" class="error" role="alert"></p>
+      <button id="login-btn" class="btn primary block lg" type="submit">دخول</button>
+      <button id="login-cancel" class="btn ghost block" type="button" hidden>رجوع</button>
+    </form>
+    <section id="login-held" class="card notice queued" hidden>
+      <div class="notice-head"><span class="n-ic" data-icon="qr"></span><b>تم حفظ مسح رمز الحضور</b></div>
+      <p>سجّل دخولك الآن وسيُرسل حضورك مباشرة بوقت المسح.</p>
+    </section>
+    <ul class="features">
+      <li><span class="f-ic" data-icon="shield"></span><div><b>هاتفك هو بطاقتك</b><small>يرتبط حسابك بهاتفك لدى كل أستاذ، فلا يستطيع غيرك تسجيل حضورك.</small></div></li>
+      <li><span class="f-ic" data-icon="wifiOff"></span><div><b>يعمل بدون إنترنت</b><small>يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال.</small></div></li>
+    </ul>
+    <button id="login-help" class="btn ghost block login-help" type="button"><span data-icon="help"></span> طريقة الاستخدام</button>
+  </section>
+
   <!-- ============================================================ home -->
   <section id="view-home" class="view" hidden>
     <header class="top">
@@ -25,7 +56,7 @@
       </div>
       <button id="btn-profile" class="me" hidden>
         <span id="me-initials" class="me-av"></span>
-        <span class="me-text"><small>الطالب</small><b id="me-name"></b></span>
+        <span class="me-text"><b id="me-name"></b><small id="me-sub"></small></span>
         <span class="me-edit" data-icon="info"></span>
       </button>
     </header>
@@ -46,10 +77,10 @@
         <button id="btn-install" class="btn primary block" hidden>تثبيت</button>
       </section>
 
-      <section id="select-card" class="card notice select" hidden>
-        <div class="notice-head"><span class="n-ic" data-icon="user"></span><b>اختر اسمك لإكمال التسجيل</b></div>
-        <p id="select-text"></p>
-        <button id="btn-select" class="btn primary block">اختيار اسمي</button>
+      <section id="check-card" class="card notice warn" hidden>
+        <div class="notice-head"><span class="n-ic" data-icon="alert"></span><b>تحقّق من بيانات دخولك</b></div>
+        <p id="check-text"></p>
+        <button id="btn-check" class="btn primary block">تعديل بيانات الدخول</button>
       </section>
 
       <section id="queue-card" class="card notice queued" hidden>
@@ -86,22 +117,6 @@
         <p id="scan-error-text"></p>
         <button id="scan-error-close" class="btn primary block">رجوع</button>
       </div>
-    </div>
-  </section>
-
-  <!-- ============================================================ choose your name -->
-  <section id="view-pick" class="view" hidden>
-    <header class="sub-top">
-      <button id="pick-back" class="icon-btn" aria-label="رجوع" data-icon="chevronRight"></button>
-      <div><b>اختر اسمك</b><small id="pick-sub"></small></div>
-    </header>
-    <div class="pick-body">
-      <p class="pick-lead">اختر اسمك من قائمة الشعبة مرة واحدة، وسيرتبط هذا الهاتف باسمك لدى الأستاذ.</p>
-      <div class="search"><span data-icon="search"></span><input id="pick-q" class="input" placeholder="ابحث عن اسمك" autocomplete="off"></div>
-      <div id="pick-suggest"></div>
-      <h4 id="pick-all-title">كل الأسماء</h4>
-      <ul id="pick-list" class="pick-list"></ul>
-      <button id="pick-missing" class="btn ghost block">اسمي غير موجود في القائمة</button>
     </div>
   </section>
 

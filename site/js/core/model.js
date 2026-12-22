@@ -8,7 +8,7 @@
  * كل تعديل يحمل طابعاً زمنياً (u)، وعند التعارض يفوز الأحدث لكل وثيقة، ولكل طالب داخل سجل المحاضرة.
  */
 import { randomId, randomHex, cleanText, toInt, AppError, SECTION_LETTERS, stableStringify } from './util.js';
-import { normalizeName } from './arabic.js';
+import { normalizeName, examKey } from './arabic.js';
 
 /**
  * What to do with a scan the phone saved offline and sent later:
@@ -313,25 +313,52 @@ export class TeacherData {
     return this.d.students.find((s) => s.devices?.[ch]?.id === deviceId) || null;
   }
 
+  /** The student of a section with this exam number (compared in its normal form). */
+  studentByExam(sectionId, studentNo, exceptId = null) {
+    const k = examKey(studentNo);
+    if (!k) return null;
+    return this.d.students.find((s) => s.sectionId === sectionId && s.id !== exceptId && s.studentNo && examKey(s.studentNo) === k) || null;
+  }
+
+  /**
+   * Add students from the teacher's list or the deanship's file: [{name, studentNo, phone}].
+   * A student already in the section (same exam number, or the same name without a different exam number)
+   * is not added twice: the missing exam number or phone is filled in, so the file can be imported again.
+   */
   addStudents(sectionId, items) {
     this._section(sectionId);
-    const existing = new Set(this.studentsOf(sectionId).map((s) => normalizeName(s.name)));
     let order = this.studentsOf(sectionId).reduce((m, s) => Math.max(m, s.order), -1) + 1;
     const added = [];
+    const updated = [];
     const skipped = [];
     const now = this.now();
     for (const it of items || []) {
       const name = cleanText(it?.name, 120);
-      if (name.length < 2) continue;
+      if (name.length < 2 || !normalizeName(name)) continue;
+      const studentNo = cleanText(it?.studentNo, 40);
+      const phone = cleanText(it?.phone, 30);
       const norm = normalizeName(name);
-      if (!norm) continue;
-      if (existing.has(norm)) { skipped.push(name); continue; }
-      existing.add(norm);
+      const same = (studentNo && this.studentByExam(sectionId, studentNo))
+        || this.studentsOf(sectionId).find((s) => normalizeName(s.name) === norm && (!s.studentNo || !studentNo || examKey(s.studentNo) === examKey(studentNo)));
+      if (same) {
+        const patch = {};
+        if (studentNo && !same.studentNo) patch.studentNo = studentNo;
+        if (phone && phone !== same.phone) patch.phone = phone;
+        if (Object.keys(patch).length) {
+          Object.assign(same, patch, { u: this.stamp() });
+          this.touch(`stu:${same.id}`);
+          updated.push(same);
+        } else {
+          skipped.push(name);
+        }
+        continue;
+      }
       const st = {
         id: randomId(12),
         sectionId,
         name,
-        studentNo: cleanText(it?.studentNo, 40),
+        studentNo,
+        phone,
         notes: '',
         devices: {},
         order: order++,
@@ -342,23 +369,28 @@ export class TeacherData {
       this.touch(`stu:${st.id}`);
       added.push(st);
     }
-    return { added, skipped };
+    return { added, updated, skipped };
   }
 
   updateStudent(id, patch) {
     const st = this.getStudent(id);
     if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
+    const sectionId = 'sectionId' in patch ? patch.sectionId : st.sectionId;
     if ('name' in patch) {
       const name = cleanText(patch.name, 120);
       if (name.length < 2) throw new AppError('BAD_INPUT', 'اكتب اسم الطالب');
       st.name = name;
     }
-    if ('studentNo' in patch) st.studentNo = cleanText(patch.studentNo, 40);
+    const studentNo = 'studentNo' in patch ? cleanText(patch.studentNo, 40) : st.studentNo;
+    const other = ('studentNo' in patch || sectionId !== st.sectionId) && this.studentByExam(sectionId, studentNo, st.id);
+    if (other) throw new AppError('EXISTS', `الرقم الامتحاني ${studentNo} مسجّل للطالب ${other.name} في هذه الشعبة`);
+    st.studentNo = studentNo || '';
+    if ('phone' in patch) st.phone = cleanText(patch.phone, 30);
     if ('notes' in patch) st.notes = cleanText(patch.notes, 300);
-    if ('sectionId' in patch && patch.sectionId !== st.sectionId) {
-      this._section(patch.sectionId);
-      st.sectionId = patch.sectionId;
-      st.order = this.studentsOf(patch.sectionId).reduce((m, s) => Math.max(m, s.order), -1) + 1;
+    if (sectionId !== st.sectionId) {
+      this._section(sectionId);
+      st.sectionId = sectionId;
+      st.order = this.studentsOf(sectionId).reduce((m, s) => Math.max(m, s.order), -1) + 1;
     }
     st.u = this.stamp();
     this.touch(`stu:${id}`);
@@ -624,7 +656,7 @@ export class TeacherData {
       id: String(s.id), shift: s.shift, name: cleanText(s.name, 30) || SECTION_LETTERS[i % 28], order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
     }));
     this.d.students = (data.students || []).filter((s) => s && s.id && secIds.has(s.sectionId) && cleanText(s.name, 120).length >= 2).map((s, i) => ({
-      id: String(s.id), sectionId: s.sectionId, name: cleanText(s.name, 120), studentNo: cleanText(s.studentNo, 40), notes: cleanText(s.notes, 300),
+      id: String(s.id), sectionId: s.sectionId, name: cleanText(s.name, 120), studentNo: cleanText(s.studentNo, 40), phone: cleanText(s.phone, 30), notes: cleanText(s.notes, 300),
       devices: s.devices && typeof s.devices === 'object' ? s.devices : {}, order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
     }));
     const stuIds = new Set(this.d.students.map((s) => s.id));

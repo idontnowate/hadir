@@ -1,7 +1,7 @@
 
 /**
- * Arabic name normalisation and fuzzy matching, so that a student who types
- * "احمد علي حسين" is matched to "أحمد علي حسين الجبوري" in the teacher's list.
+ * Arabic name normalisation (to find the same name written differently), and the forms of exam
+ * numbers and phone numbers used to recognise a student when they sign in.
  */
 
 const DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06ED]/g;
@@ -30,73 +30,25 @@ function normalizeName(input) {
   return s;
 }
 
-function nameTokens(name) {
-  const n = normalizeName(name);
-  return n ? n.split(' ') : [];
-}
+/**
+ * The form of an exam number used to compare it: Latin digits, lower case, without spaces, separators
+ * (- _ / \\ .) and the invisible direction marks that text copied from Excel or Word often carries.
+ * The same rule is in the student page (s/outbox.js), supabase/hadir.sql and local/server.py.
+ */
+const EXAM_SEPARATORS = /[\s\-_/\\.\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
-function normalizeStudentNo(no) {
-  return toLatinDigits(String(no ?? '')).replace(/[\s\-_/\\.]/g, '').toLowerCase();
-}
-
-function leadingMatches(a, b) {
-  const k = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < k && a[i] === b[i]) i++;
-  return i;
-}
-
-// A name cut short in the middle of a compound: "عبد" for "عبد الله", "ابو" for "ابو بكر".
-const COMPOUND_HEADS = new Set(['عبد', 'عبدال', 'ابو']);
-function compoundCut(a, b) {
-  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
-  return COMPOUND_HEADS.has(short) && long.length > short.length && long.startsWith(short);
-}
-
-/** True when the shorter name is the start of the longer one (at least 3 parts). */
-function prefixMatch(t, p) {
-  const k = Math.min(t.length, p.length);
-  if (k < 3) return false;
-  const lead = leadingMatches(t, p);
-  return lead === k || (lead === k - 1 && compoundCut(t[k - 1], p[k - 1]));
+function examKey(no) {
+  return toLatinDigits(String(no ?? '')).replace(EXAM_SEPARATORS, '').toLowerCase();
 }
 
 /**
- * @param {{name?: string, studentNo?: string}} who
- * @param {Array<{id: string, name: string, studentNo?: string}>} students
- * @returns {{match: object|null, suggestions: string[]}}
+ * The part of a phone number used to compare it: its last 10 digits, so that "07701234567",
+ * "7701234567" (Excel drops the leading zero) and "+964 770 123 4567" are the same number.
+ * Empty when there are fewer than 7 digits. Same rule in s/outbox.js, hadir.sql and server.py.
  */
-function matchStudent(who, students) {
-  const no = normalizeStudentNo(who.studentNo);
-  if (no.length >= 2) {
-    const byNo = students.filter((s) => s.studentNo && normalizeStudentNo(s.studentNo) === no);
-    if (byNo.length === 1) return { match: byNo[0], suggestions: [] };
-  }
-  const p = nameTokens(who.name);
-  if (!p.length) return { match: null, suggestions: [] };
-  const pj = p.join(' ');
-  const prepared = students.map((s) => ({ s, t: nameTokens(s.name) }));
-
-  const exact = prepared.filter((x) => x.t.join(' ') === pj);
-  if (exact.length === 1) return { match: exact[0].s, suggestions: [] };
-  if (exact.length > 1) return { match: null, suggestions: exact.map((x) => x.s.id) };
-
-  // Prefix match: "first, father, grandfather" at least, e.g. 3-part vs 4-part names.
-  const prefix = prepared.filter((x) => prefixMatch(x.t, p));
-  if (prefix.length === 1) return { match: prefix[0].s, suggestions: [] };
-
-  // No safe match: rank suggestions for the picker.
-  const scored = prepared
-    .map((x) => {
-      const lead = leadingMatches(x.t, p);
-      const overlap = x.t.filter((tok) => p.includes(tok)).length;
-      return { id: x.s.id, score: lead * 10 + overlap };
-    })
-    .filter((x) => x.score >= 10)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5)
-    .map((x) => x.id);
-  return { match: null, suggestions: scored };
+function phoneKey(phone) {
+  const d = toLatinDigits(String(phone ?? '')).replace(/\D/g, '');
+  return d.length >= 7 ? d.slice(-10) : '';
 }
 
-export { normalizeName, nameTokens, normalizeStudentNo, matchStudent, toLatinDigits };
+export { normalizeName, examKey, phoneKey, toLatinDigits };

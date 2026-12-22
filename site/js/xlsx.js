@@ -46,7 +46,12 @@ function cellText(v) {
   return String(v);
 }
 
-const NUMERIC = /^[\d\s.\-/()]+$/;
+const NUMERIC = /^[\d\s.\-/()+]+$/;
+const NAME_HEAD = /(^|[\s_\-/(])(ال)?اسم($|[\s_\-/)])|\bname\b/i;
+const PHONE_HEAD = /(هاتف|الهاتف|موبايل|الموبايل|جوال|الجوال|تلفون|تليفون|phone|mobile|tel\b)/i;
+const EXAM_HEAD = /(امتحان|exam)/i;
+const NO_HEAD = /(رقم|الرقم|\bid\b|\bno\b|number|كود)/i;
+const SEQ_HEAD = /^(ت|م|#|ر\.?ت|تسلسل|التسلسل|seq)$/i;
 
 /** Strip "1-", "١)", "3." numbering in front of a pasted name. */
 function stripNumbering(s) {
@@ -58,21 +63,36 @@ function looksLikeName(s) {
   return t.length >= 3 && !NUMERIC.test(toLatinDigits(t)) && /\p{L}/u.test(t);
 }
 
-/** Pick name / number columns from a grid of rows (array of arrays of strings). */
+/** An Iraqi mobile number, written in any of the usual ways (07.., 7.. without the zero, +964 7.., 00964 7..). */
+function looksLikePhone(s) {
+  const d = toLatinDigits(String(s || '')).replace(/[\s\-().]/g, '');
+  return /^(\+?964|00964|0)?7\d{9}$/.test(d);
+}
+
+/** A phone number as the teacher will see it: digits only, with the leading zero Excel drops put back. */
+function tidyPhone(s) {
+  const d = toLatinDigits(String(s || '')).replace(/[^\d+]/g, '');
+  return /^7\d{9}$/.test(d) ? `0${d}` : d;
+}
+
+/** Pick the name, exam number and phone columns from a grid of rows (array of arrays of strings). */
 function rowsToStudents(rows) {
   rows = rows.map((r) => r.map((c) => cleanText(c, 200))).filter((r) => r.some((c) => c));
   if (!rows.length) return [];
   const width = Math.max(...rows.map((r) => r.length));
   let header = null;
-  const headIdx = rows.findIndex((r, i) => i < 5 && r.some((c) => /(اسم|الاسم|name)/i.test(c)));
+  const headIdx = rows.findIndex((r, i) => i < 5 && r.some((c) => NAME_HEAD.test(c) && !PHONE_HEAD.test(c)) && !r.some(looksLikePhone));
   if (headIdx >= 0) header = rows[headIdx];
   const body = headIdx >= 0 ? rows.slice(headIdx + 1) : rows;
 
   let nameCol = -1;
   let noCol = -1;
+  let phoneCol = -1;
   if (header) {
-    nameCol = header.findIndex((c) => /(اسم|الاسم|name)/i.test(c));
-    noCol = header.findIndex((c, i) => i !== nameCol && /(رقم|الرقم|id|no\b|number|كود)/i.test(c) && !/^ت$|تسلسل/.test(c));
+    nameCol = header.findIndex((c) => NAME_HEAD.test(c) && !PHONE_HEAD.test(c));
+    phoneCol = header.findIndex((c, i) => i !== nameCol && PHONE_HEAD.test(c));
+    noCol = header.findIndex((c, i) => i !== nameCol && i !== phoneCol && EXAM_HEAD.test(c));
+    if (noCol < 0) noCol = header.findIndex((c, i) => i !== nameCol && i !== phoneCol && NO_HEAD.test(c) && !SEQ_HEAD.test(c.trim()));
   }
   if (nameCol < 0) {
     // Column with the most name-like, longest text.
@@ -88,14 +108,22 @@ function rowsToStudents(rows) {
     }
   }
   if (nameCol < 0) return [];
-  if (noCol < 0) {
-    // An ID-looking column (not a 1,2,3 sequence).
+  const filled = (c) => body.map((r) => r[c] || '').filter(Boolean);
+  if (phoneCol < 0) {
     for (let c = 0; c < width; c++) {
-      if (c === nameCol) continue;
-      const vals = body.map((r) => toLatinDigits(r[c] || '')).filter(Boolean);
+      if (c === nameCol || c === noCol) continue;
+      const vals = filled(c);
+      if (vals.length >= Math.max(1, body.length * 0.3) && vals.filter(looksLikePhone).length >= vals.length * 0.7) { phoneCol = c; break; }
+    }
+  }
+  if (noCol < 0) {
+    // A number-looking column (not a 1,2,3 sequence, not the phones).
+    for (let c = 0; c < width; c++) {
+      if (c === nameCol || c === phoneCol) continue;
+      const vals = filled(c).map(toLatinDigits);
       if (vals.length < Math.max(1, body.length * 0.5)) continue;
       const idLike = vals.filter((v) => /^[A-Za-z0-9\-/]{3,}$/.test(v));
-      const isSeq = vals.every((v, i) => Number(v) === i + 1 || Number(v) === Number(vals[0]) + i);
+      const isSeq = Number(vals[0]) < 10 && vals.every((v, i) => Number(v) === Number(vals[0]) + i);
       if (idLike.length >= vals.length * 0.8 && !isSeq) { noCol = c; break; }
     }
   }
@@ -103,22 +131,56 @@ function rowsToStudents(rows) {
   for (const r of body) {
     const name = stripNumbering(r[nameCol] || '');
     if (!looksLikeName(name)) continue;
-    out.push({ name, studentNo: noCol >= 0 ? toLatinDigits(r[noCol] || '') : '' });
+    out.push({
+      name,
+      studentNo: noCol >= 0 ? toLatinDigits(r[noCol] || '').trim() : '',
+      phone: phoneCol >= 0 ? tidyPhone(r[phoneCol]) : '',
+    });
   }
   return out;
 }
 
-/** Parse pasted text: one student per line, optional number separated by tab/comma. */
+const NUM_TOKEN = /^[+\d٠-٩][\d٠-٩\-+/()]*$/;
+
+/** "أحمد علي حسين 1001 0770 123 4567" -> ['أحمد علي حسين', '1001', '07701234567'] */
+function splitTrailingNumbers(line) {
+  const tokens = line.split(/\s+/).filter(Boolean);
+  let k = tokens.length;
+  while (k > 0 && NUM_TOKEN.test(tokens[k - 1])) k--;
+  const nums = tokens.slice(k);
+  if (!k || !nums.length) return [line];
+  const cells = [tokens.slice(0, k).join(' ')];
+  // a phone number may be written in groups: find the longest ending that is one
+  for (let n = Math.min(4, nums.length); n >= 1; n--) {
+    const tail = nums.slice(-n).join('');
+    if (looksLikePhone(tail)) {
+      if (nums.length > n) cells.push(nums.slice(0, -n).join(''));
+      cells.push(tail);
+      return cells;
+    }
+  }
+  return cells.concat(nums);
+}
+
+/** Parse pasted text: one student per line; the exam number and phone separated by tab, comma, ; or spaces. */
 function parseText(text) {
   const rows = String(text || '')
     .split(/\r?\n/)
-    .map((line) => line.split(/\t|;|,(?=\s*[\dA-Za-z٠-٩]+\s*$)/).map((c) => c.trim()));
+    .map((line) => {
+      let cells = line.split(/\t|;|\|/).map((c) => c.trim());
+      if (cells.length <= 1) {
+        const parts = line.split(/\s*[,،]\s*/).map((c) => c.trim());
+        if (parts.length > 1 && parts.slice(1).every((c) => !c || NUM_TOKEN.test(c.replace(/\s+/g, '')))) cells = parts.map((c, i) => (i ? c.replace(/\s+/g, '') : c));
+      }
+      if (cells.length <= 1) cells = splitTrailingNumbers(stripNumbering(line.trim()));
+      return cells;
+    });
   // Single-column paste: every line is a name.
   if (rows.every((r) => r.length <= 1)) {
     return rows
       .map((r) => stripNumbering(r[0] || ''))
       .filter(looksLikeName)
-      .map((name) => ({ name, studentNo: '' }));
+      .map((name) => ({ name, studentNo: '', phone: '' }));
   }
   return rowsToStudents(rows);
 }
@@ -205,7 +267,7 @@ function addSectionSheet(wb, used, { td, account, section }) {
     views: [{ rightToLeft: true, state: 'frozen', xSplit: 3, ySplit: 4 }],
     pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
   });
-  const head = ['ت', 'اسم الطالب', 'الرقم', ...sessions.map((s) => `${fmtDate(s.startedAt, { month: '2-digit', day: '2-digit' })}\n${fmtTime(s.startedAt)}`), 'حضور', 'تأخير', 'مجاز', 'غياب', 'نسبة الحضور', 'نسبة الغياب', 'الحالة'];
+  const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', ...sessions.map((s) => `${fmtDate(s.startedAt, { month: '2-digit', day: '2-digit' })}\n${fmtTime(s.startedAt)}`), 'حضور', 'تأخير', 'مجاز', 'غياب', 'نسبة الحضور', 'نسبة الغياب', 'الحالة'];
   titleRows(
     ws,
     `سجل حضور مادة ${account.subject} - ${sectionLabel(section)}`,
@@ -249,7 +311,7 @@ function addSectionSheet(wb, used, { td, account, section }) {
   });
   ws.getColumn(1).width = 5;
   ws.getColumn(2).width = 34;
-  ws.getColumn(3).width = 13;
+  ws.getColumn(3).width = 16;
   for (let k = 0; k < sessions.length; k++) ws.getColumn(4 + k).width = 9;
   const base = 4 + sessions.length;
   for (let k = 0; k < 6; k++) ws.getColumn(base + k).width = 11;
@@ -275,7 +337,7 @@ async function exportSession({ td, account, session }) {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('الحضور', { views: [{ rightToLeft: true, state: 'frozen', ySplit: 4 }] });
-  const head = ['ت', 'اسم الطالب', 'الرقم', 'الحالة', 'وقت التسجيل', 'طريقة التسجيل'];
+  const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', 'الحالة', 'وقت التسجيل', 'طريقة التسجيل'];
   const c = td.sessionCounts(session);
   titleRows(
     ws,
@@ -297,7 +359,7 @@ async function exportSession({ td, account, session }) {
     row.getCell(4).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: sty.fill } };
     row.getCell(4).font = { name: 'Arial', bold: true, color: { argb: sty.font } };
   });
-  [5, 34, 13, 16, 14, 24].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+  [5, 34, 16, 16, 14, 24].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
   return toBlob(wb);
 }
 
@@ -305,13 +367,17 @@ async function writeTemplate() {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('الطلاب', { views: [{ rightToLeft: true }] });
-  styleHeader(ws.addRow(['ت', 'الاسم', 'الرقم الجامعي (اختياري)']));
-  ws.addRow([1, 'أحمد علي حسين محمد', '']);
-  ws.addRow([2, 'زينب كريم عبد الله جاسم', '']);
+  // exam numbers and phones as text, so that Excel keeps the leading zero
+  ws.getColumn(3).numFmt = '@';
+  ws.getColumn(4).numFmt = '@';
+  styleHeader(ws.addRow(['ت', 'الاسم', 'الرقم الامتحاني', 'رقم الهاتف']));
+  ws.addRow([1, 'أحمد علي حسين محمد', '2025001', '07701234567']);
+  ws.addRow([2, 'زينب كريم عبد الله جاسم', '2025002', '07801234567']);
   ws.getColumn(1).width = 6;
   ws.getColumn(2).width = 38;
-  ws.getColumn(3).width = 24;
+  ws.getColumn(3).width = 20;
+  ws.getColumn(4).width = 20;
   return toBlob(wb);
 }
 
-export { importStudentsFile, parseText, rowsToStudents, exportSections, exportSession, writeTemplate, STATUS_TEXT, METHOD_TEXT };
+export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, writeTemplate, STATUS_TEXT, METHOD_TEXT };

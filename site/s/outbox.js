@@ -68,7 +68,7 @@
     var done = 0;
     var drop = [];
     items.forEach(function (it) {
-      if (it.status === 'queued' || it.status === 'select' || it.status === 'sent' || it.status === 'sending') return;
+      if (it.status === 'queued' || it.status === 'held' || it.status === 'sent' || it.status === 'sending') return;
       done++;
       if (done > 80) drop.push(it.id);
     });
@@ -92,6 +92,23 @@
     try { s = decodeURIComponent(s); } catch (e) { /* keep as is */ }
     var m = CODE_RE.exec(s.trim());
     return m ? { acct: m[1], sid: m[2], step: Number(m[3]), tok: m[4] } : null;
+  }
+
+  function latinDigits(s) {
+    return String(s == null ? '' : s)
+      .replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x0660); })
+      .replace(/[\u06F0-\u06F9]/g, function (d) { return String(d.charCodeAt(0) - 0x06F0); });
+  }
+
+  /** The exam number as typed, cleaned: Latin digits, no spaces or invisible marks (the teacher compares it the same way). */
+  function cleanExam(s) {
+    return latinDigits(s).replace(/[\s\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').slice(0, 40);
+  }
+
+  /** The last 10 digits of a phone number: 07701234567, 7701234567 and +964 770 123 4567 are the same number. */
+  function phoneKey(s) {
+    var d = latinDigits(s).replace(/\D/g, '');
+    return d.length >= 7 ? d.slice(-10) : '';
   }
 
   function looksLikeHadir(text) {
@@ -132,12 +149,17 @@
       .then(function (v) { clearTimeout(timer); return v; }, function (e) { clearTimeout(timer); throw e; });
   }
 
-  /** Send a scan. `queued` = not sent at the moment of scanning (checked against the time the code was shown). */
+  /**
+   * Send a scan. `queued` = not sent at the moment of scanning (checked against the time the code was shown).
+   * The exam number and phone are those the student was signed in with when scanning (it.ex, it.ph), or now (ctx).
+   */
   function submitScan(cfg, it, ctx, queued) {
     var now = Date.now();
     var body = { step: it.step, tok: it.tok, dev: ctx.dev, queued: !!queued, scannedAt: it.scannedAt, sentAt: now };
-    if (ctx.name) body.name = String(ctx.name).slice(0, 120);
-    if (ctx.hint) body.hint = ctx.hint;
+    var ex = it.ex || ctx.ex;
+    var ph = it.ex ? it.ph : ctx.ph;
+    if (ex) body.ex = String(ex).slice(0, 40);
+    if (ph) body.ph = String(ph).slice(0, 20);
     return rpc(cfg, 'submit', { p_code: it.acct, p_sid: it.sid, p_kind: 'scan', p_body: body, p_device: ctx.dev }).then(function (r) {
       it.scanId = r.id;
       it.receipt = r.receipt;
@@ -148,14 +170,14 @@
     });
   }
 
-  /** Send the name the student chose from the section list. */
-  function submitClaim(cfg, it, studentId, dev) {
-    return rpc(cfg, 'submit', { p_code: it.acct, p_sid: it.sid, p_kind: 'claim', p_body: { ticket: it.ticket, studentId: studentId, dev: dev }, p_device: dev }).then(function (r) {
-      it.scanId = r.id;
-      it.receipt = r.receipt;
-      it.sentAt = Date.now();
-      it.status = 'sent';
-      return it;
+  /**
+   * Sign in with the exam number and phone of the deanship list. Resolves {ok, name, exam, phoneListed};
+   * rejects with code NO_EXAM, BAD_PHONE, BAD_INPUT, RATE, or a connection problem (OFFLINE, SERVER, NO_SCHEMA).
+   */
+  function studentLogin(cfg, exam, phone) {
+    return rpc(cfg, 'student_login', { p_exam: cleanExam(exam), p_phone: phoneKey(phone) }, 12000).then(function (r) {
+      if (!r.ok) throw err('SERVER');
+      return r;
     });
   }
 
@@ -169,12 +191,11 @@
   function outcome(res) {
     if (!res || typeof res !== 'object') return 'retry';
     if (res.ok) return res.result === 'pending' ? 'pending' : 'done';
-    if (res.code === 'SELECT') return 'select';
     return 'failed';
   }
 
-  /** Record the teacher's answer on the item; remember who this phone belongs to. */
-  function applyResult(it, res, profile, hints) {
+  /** Record the teacher's answer on the item. */
+  function applyResult(it, res) {
     var o = outcome(res);
     it.attempts = (it.attempts || 0) + 1;
     it.lastTryAt = Date.now();
@@ -189,21 +210,6 @@
       it.message = res.message;
       it.studentName = res.student && res.student.name;
       it.code = null;
-      delete it.ticket;
-      delete it.roster;
-      delete it.suggestions;
-      if (res.student && res.student.id) {
-        if (hints) hints[it.acct] = res.student.id;
-        if (profile) profile.name = res.student.name;
-      }
-    } else if (o === 'select') {
-      it.status = 'select';
-      it.ticket = res.ticket;
-      it.ticketAt = Date.now();
-      it.roster = res.roster || [];
-      it.suggestions = res.suggestions || [];
-      it.message = res.message;
-      it.selectQueued = !!it.queuedSend;
     } else if (o === 'failed') {
       it.status = 'failed';
       it.code = res.code;
@@ -223,25 +229,25 @@
   /** Send every saved scan and collect the answers that arrived. */
   function flush() {
     return withLock(function () {
-      return Promise.all([getMeta('cfg'), getMeta('dev'), getMeta('profile'), getMeta('hints'), allItems()]).then(function (v) {
+      return Promise.all([getMeta('cfg'), getMeta('dev'), getMeta('login'), allItems()]).then(function (v) {
         var cfg = v[0];
         var dev = v[1];
-        var profile = v[2] || {};
-        var hints = v[3] || {};
-        var items = v[4];
+        var login = v[2];
+        var items = v[3];
         var out = { changed: [], offline: false, queued: 0, sending: 0, results: [] };
         if (!cfg || !dev) return out;
-        var metaChanged = false;
+        var who = login && login.exam ? { ex: cleanExam(login.exam), ph: phoneKey(login.phone) } : null;
         // a scan stays 'sending' only while the page sends it; long after, the page was closed meanwhile
         var stale = Date.now() - 90000;
-        var queued = items.filter(function (i) { return i.status === 'queued' || (i.status === 'sending' && (i.scannedAt || 0) < stale); }).reverse();
+        // a scan saved before signing in waits for the sign-in
+        var queued = items.filter(function (i) { return (i.status === 'queued' || (i.status === 'sending' && (i.scannedAt || 0) < stale)) && (i.ex || who); }).reverse();
         out.sending = items.filter(function (i) { return i.status === 'sending' && (i.scannedAt || 0) >= stale; }).length;
         var sent = items.filter(function (i) { return i.status === 'sent'; });
 
         function sendNext(k) {
           if (k >= queued.length) return Promise.resolve();
           var it = queued[k];
-          return submitScan(cfg, it, { dev: dev, name: profile.name, hint: hints[it.acct] }, true).then(function () {
+          return submitScan(cfg, it, { dev: dev, ex: who && who.ex, ph: who && who.ph }, true).then(function () {
             out.changed.push(it.id);
             sent.push(it);
             return putItem(it).then(function () { return sendNext(k + 1); });
@@ -266,8 +272,7 @@
           }
           return fetchResult(cfg, it).then(function (res) {
             if (!res) return checkNext(k + 1);
-            var o = applyResult(it, res, profile, hints);
-            if (o === 'done' || o === 'pending') metaChanged = true;
+            var o = applyResult(it, res);
             out.changed.push(it.id);
             out.results.push({ id: it.id, outcome: o });
             return putItem(it).then(function () { return checkNext(k + 1); });
@@ -286,7 +291,6 @@
 
         return sendNext(0)
           .then(function () { return checkNext(0); })
-          .then(function () { return metaChanged ? Promise.all([setMeta('hints', hints), setMeta('profile', profile)]) : null; })
           .then(allItems)
           .then(function (list) {
             out.queued = list.filter(function (i) { return i.status === 'queued'; }).length;
@@ -313,7 +317,9 @@
     configFrom: configFrom,
     rpc: rpc,
     submitScan: submitScan,
-    submitClaim: submitClaim,
+    studentLogin: studentLogin,
+    cleanExam: cleanExam,
+    phoneKey: phoneKey,
     fetchResult: fetchResult,
     applyResult: applyResult,
     outcome: outcome,
