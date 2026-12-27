@@ -13,7 +13,7 @@ import * as xlsx from './xlsx.js';
 
 const CFG = self.HADIR_CONFIG || {};
 const MODE = CFG.local ? 'local' : 'cloud';
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const cloud = CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
 const local = MODE === 'local' ? new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
 const primary = MODE === 'local' ? local : cloud;

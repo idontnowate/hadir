@@ -25,7 +25,7 @@
     </div>
     <form id="login-form" class="card login-card" novalidate autocomplete="off">
       <h2>تسجيل الدخول</h2>
-      <p class="login-lead">أدخل رقمك الامتحاني ورقم هاتفك كما هما في سجلات عمادة الكلية. تسجّل الدخول مرة واحدة فقط في هذا الهاتف.</p>
+      <p class="login-lead">أدخل رقمك الامتحاني ورقم هاتفك كما هما في سجلات عمادة الكلية. سجّل الدخول من هاتفك أنت: بعد أول تسجيل حضور يرتبط حسابك به ولا يمكن تسجيل الخروج منه.</p>
       <label class="field"><span>الرقم الامتحاني</span>
         <input id="login-exam" class="input ltr" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="next">
       </label>
@@ -41,7 +41,7 @@
       <p>سجّل دخولك الآن وسيُرسل حضورك مباشرة بوقت المسح.</p>
     </section>
     <ul class="features">
-      <li><span class="f-ic" data-icon="shield"></span><div><b>هاتفك هو بطاقتك</b><small>يرتبط حسابك بهاتفك لدى كل أستاذ، فلا يستطيع غيرك تسجيل حضورك.</small></div></li>
+      <li><span class="f-ic" data-icon="lock"></span><div><b>هاتفك هو بطاقتك</b><small>حساب واحد لكل هاتف، فلا يستطيع غيرك تسجيل حضورك.</small></div></li>
       <li><span class="f-ic" data-icon="wifiOff"></span><div><b>يعمل بدون إنترنت</b><small>يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال.</small></div></li>
     </ul>
     <button id="login-help" class="btn ghost block login-help" type="button"><span data-icon="help"></span> طريقة الاستخدام</button>
@@ -57,7 +57,7 @@
       <button id="btn-profile" class="me" hidden>
         <span id="me-initials" class="me-av"></span>
         <span class="me-text"><b id="me-name"></b><small id="me-sub"></small></span>
-        <span class="me-edit" data-icon="info"></span>
+        <span id="me-state" class="me-edit"></span>
       </button>
     </header>
 
@@ -78,7 +78,7 @@
       </section>
 
       <section id="check-card" class="card notice warn" hidden>
-        <div class="notice-head"><span class="n-ic" data-icon="alert"></span><b>تحقّق من بيانات دخولك</b></div>
+        <div class="notice-head"><span class="n-ic" data-icon="alert"></span><b id="check-title"></b></div>
         <p id="check-text"></p>
         <button id="btn-check" class="btn primary block">تعديل بيانات الدخول</button>
       </section>

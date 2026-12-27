@@ -1,1 +1,1 @@
-self.HADIR_BUILD = '2.1.0';
+self.HADIR_BUILD = '2.2.0';

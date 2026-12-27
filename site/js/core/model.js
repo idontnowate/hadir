@@ -8,7 +8,7 @@
  * كل تعديل يحمل طابعاً زمنياً (u)، وعند التعارض يفوز الأحدث لكل وثيقة، ولكل طالب داخل سجل المحاضرة.
  */
 import { randomId, randomHex, cleanText, toInt, AppError, SECTION_LETTERS, stableStringify } from './util.js';
-import { normalizeName, examKey } from './arabic.js';
+import { normalizeName, examKey, phoneKey } from './arabic.js';
 
 /**
  * What to do with a scan the phone saved offline and sent later:
@@ -94,6 +94,19 @@ export function mergeDoc(key, a, b) {
 }
 
 const liveRec = (r) => (r && r.status !== 'absent' ? r : null);
+
+/**
+ * One student entered twice by the teacher (in two sections): the same exam number and the same phone, or the
+ * same name when a phone is missing. Lists numbered 1, 2, 3... in each section are different students.
+ */
+export function samePerson(a, b) {
+  if (a.id === b.id) return true;
+  const ek = examKey(a.studentNo);
+  if (!ek || ek !== examKey(b.studentNo)) return false;
+  const pa = phoneKey(a.phone);
+  const pb = phoneKey(b.phone);
+  return pa && pb ? pa === pb : normalizeName(a.name) === normalizeName(b.name);
+}
 
 // ------------------------------------------------------------------ teacher data
 export class TeacherData {
@@ -308,9 +321,15 @@ export class TeacherData {
     return this.d.students.filter((s) => s.sectionId === sectionId).sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
   }
 
-  findStudentByDevice(ch, deviceId) {
-    if (!deviceId) return null;
-    return this.d.students.find((s) => s.devices?.[ch]?.id === deviceId) || null;
+  /** Every entry of this student in the teacher's lists (a student can be in two sections). */
+  entriesOf(st) {
+    const ek = examKey(st.studentNo);
+    return this.d.students.filter((s) => s.id === st.id || (ek && examKey(s.studentNo) === ek && samePerson(s, st)));
+  }
+
+  /** Another student this phone is linked to, if any. */
+  otherOnDevice(ch, deviceId, st) {
+    return this.d.students.find((s) => s.devices?.[ch]?.id === deviceId && !samePerson(s, st)) || null;
   }
 
   /** The student of a section with this exam number (compared in its normal form). */
@@ -404,18 +423,36 @@ export class TeacherData {
     return set.size;
   }
 
+  /**
+   * Let a student use a new phone: removes the link in every section. `released` keeps what was removed and when,
+   * so the sign-in (which looks at the lists of all teachers) no longer counts the old phone.
+   */
   resetDevice(id) {
     const st = this.getStudent(id);
     if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
-    st.devices = {};
-    st.u = this.stamp();
-    this.touch(`stu:${id}`);
+    const entries = this.entriesOf(st);
+    const removed = {};
+    for (const s of entries) {
+      for (const [ch, b] of Object.entries(s.devices || {})) if (b?.id && !(removed[ch]?.at >= b.at)) removed[ch] = b;
+    }
+    const at = this.now();
+    for (const s of entries) {
+      s.released = { ...removed, at };
+      s.devices = {};
+      s.u = this.stamp();
+      this.touch(`stu:${s.id}`);
+    }
     return st;
   }
 
-  bindDevice(student, ch, deviceId, at) {
-    if (!deviceId || student.devices?.[ch]?.id === deviceId) return;
-    student.devices = { ...(student.devices || {}), [ch]: { id: deviceId, at } };
+  /** `host`: the address of the hall PC the phone used (a phone has a separate id for each address). */
+  bindDevice(student, ch, deviceId, at, host) {
+    const cur = student.devices?.[ch];
+    if (!deviceId || (cur?.id === deviceId && (cur.host || !host))) return;
+    // a scan that arrived before the teacher released the phone but was read after it
+    const link = { id: deviceId, at: Math.max(at, (student.released?.at || 0) + 1) };
+    if (host) link.host = host;
+    student.devices = { ...(student.devices || {}), [ch]: link };
     student.u = this.stamp();
     this.touch(`stu:${student.id}`);
   }
@@ -657,7 +694,8 @@ export class TeacherData {
     }));
     this.d.students = (data.students || []).filter((s) => s && s.id && secIds.has(s.sectionId) && cleanText(s.name, 120).length >= 2).map((s, i) => ({
       id: String(s.id), sectionId: s.sectionId, name: cleanText(s.name, 120), studentNo: cleanText(s.studentNo, 40), phone: cleanText(s.phone, 30), notes: cleanText(s.notes, 300),
-      devices: s.devices && typeof s.devices === 'object' ? s.devices : {}, order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
+      devices: s.devices && typeof s.devices === 'object' ? s.devices : {}, ...(s.released?.at ? { released: s.released } : {}),
+      order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
     }));
     const stuIds = new Set(this.d.students.map((s) => s.id));
     this.d.sessions = [];

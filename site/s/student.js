@@ -3,6 +3,7 @@
  * يسجّل الطالب دخوله مرة واحدة بالرقم الامتحاني ورقم الهاتف (كما في قائمة العمادة لدى الأستاذ)، ثم يمسح الرمز
  * المتغير على شاشة الأستاذ (من داخل الصفحة أو بكاميرا الهاتف)، فيُرسل المسح إلى الخادم ويقرر جهاز الأستاذ قبوله.
  * إذا لم يتوفر اتصال يُحفظ المسح في الهاتف ويُرسل تلقائياً لاحقاً.
+ * بعد أول حضور مقبول يبقى الحساب على هذا الهاتف: لا تسجيل خروج ولا حساب آخر حتى يسمح الأستاذ بهاتف جديد.
  */
 (function () {
   'use strict';
@@ -22,7 +23,9 @@
 
   var items = [];
   var dev = '';
-  // {exam, phone, name, verified, phoneListed, at, problem}: the student signed in on this phone
+  // {exam, phone, name, verified, phoneListed, at, checkedAt, problem, owner, lockedAt, seenAt}: the student signed in on
+  // this phone. lockedAt: attendance was registered from it, so the account stays (0: the server said the phone is not
+  // linked; undefined: not known yet); seenAt: the last accepted attendance; owner: the student a refused phone belongs to
   var login = null;
   var verifying = null;
   var view = 'boot';
@@ -30,7 +33,7 @@
   var busy = false;
   var flushing = null;
   var flushTimer = null;
-  var sheet = { open: false, busy: false, actions: [] };
+  var sheet = { open: false, busy: false, actions: [], kind: '' };
   var installPrompt = null;
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -91,10 +94,10 @@
 
   // ------------------------------------------------------------------ bottom sheet
 
-  /** o: {tone, icon, title, text, tips, details, actions: [{label, cls, icon, close, onClick}], busy} */
+  /** o: {kind, tone, icon, title, text, tips, details, actions: [{label, cls, icon, close, onClick}], busy} */
   function openSheet(o) {
     hideToast();
-    sheet = { open: true, busy: !!o.busy, actions: o.actions || [] };
+    sheet = { open: true, busy: !!o.busy, actions: o.actions || [], kind: o.kind || '' };
     var h = '';
     if (o.busy) h += '<div class="sheet-spin"><span class="spinner big"></span></div>';
     else if (o.icon) h += '<div class="sheet-icon ' + esc(o.tone || 'info') + '">' + icon(o.icon) + '</div>';
@@ -122,7 +125,7 @@
   }
 
   function closeSheet() {
-    sheet = { open: false, busy: false, actions: [] };
+    sheet = { open: false, busy: false, actions: [], kind: '' };
     var el = $('sheet');
     el.classList.remove('open');
     el.hidden = true;
@@ -137,14 +140,14 @@
         'سجّل دخولك مرة واحدة بالرقم الامتحاني ورقم الهاتف كما هما في سجلات عمادة الكلية.',
         'افتح تطبيق الكاميرا في هاتفك ووجّهه نحو رمز الحضور على الشاشة، ثم اضغط الرابط الذي يظهر.',
         'الرمز يتغير كل ثانيتين، لذلك صورة الرمز لا تنفع. امسح الرمز الظاهر أمامك مباشرة.',
-        'عند أول تسجيل لدى كل أستاذ يرتبط حسابك بهاتفك هذا، فسجّل حضورك دائماً من هاتفك.',
+        'بعد أول تسجيل حضور يرتبط حسابك بهاتفك هذا، فلا يمكن تسجيل الخروج منه أو استخدامه لحساب طالب آخر.',
       ]
       : [
         'سجّل دخولك مرة واحدة بالرقم الامتحاني ورقم الهاتف كما هما في سجلات عمادة الكلية.',
         'أضف هذه الصفحة إلى الشاشة الرئيسية لهاتفك لتفتحها بسرعة وتعمل حتى بدون إنترنت.',
         'عندما يعرض الأستاذ رمز الحضور اضغط «امسح رمز الحضور» ووجّه الكاميرا نحو الشاشة، أو امسح الرمز بتطبيق الكاميرا في هاتفك.',
         'الرمز يتغير كل ثانيتين، لذلك صورة الرمز لا تنفع. امسح الرمز الظاهر أمامك مباشرة.',
-        'عند أول تسجيل لدى كل أستاذ يرتبط حسابك بهاتفك هذا، فسجّل حضورك دائماً من هاتفك.',
+        'بعد أول تسجيل حضور يرتبط حسابك بهاتفك هذا، فلا يمكن تسجيل الخروج منه أو استخدامه لحساب طالب آخر.',
         'إذا لم يتوفر إنترنت يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال. يفضّل أن يكون ذلك قبل نهاية المحاضرة.',
       ];
     openSheet({ tone: 'info', icon: 'book', title: 'طريقة تسجيل الحضور', tips: tips, actions: [{ label: 'فهمت', cls: 'primary', close: true }] });
@@ -152,22 +155,43 @@
 
   function openProfile() {
     if (!login) return showLogin();
+    profileSheet();
+    var state = function () { return [login.name, login.phone, login.verified, !!login.lockedAt].join('|'); };
+    var before = state();
+    // the teacher may have allowed a new phone meanwhile
+    verifyLogin(10000).then(function () { if (login && sheet.kind === 'profile' && state() !== before) profileSheet(); });
+  }
+
+  function profileSheet() {
+    var locked = !!login.lockedAt;
+    var waiting = !locked && login.verified && waitingScan();
+    var actions = [{ label: 'طريقة الاستخدام', icon: 'help', onClick: openHelp }];
+    if (!locked && !waiting) {
+      actions.unshift({ label: 'تعديل بيانات الدخول', icon: 'pencil', onClick: function () { showLogin(login); } });
+      actions.push({ label: 'تسجيل الخروج', icon: 'x', cls: 'ghost danger', onClick: confirmLogout });
+    }
+    actions.push({ label: 'إغلاق', cls: 'primary', close: true });
     openSheet({
+      kind: 'profile',
       tone: 'info',
-      icon: 'user',
+      icon: locked ? 'lock' : 'user',
       title: login.name || 'الطالب',
       text: login.verified ? '' : 'لم يتم التحقق من بياناتك بعد. سيتم ذلك تلقائياً عند الاتصال.',
-      details: [['الرقم الامتحاني', login.exam], ['رقم الهاتف', login.phone], ['رمز هذا الهاتف', dev.slice(1, 7).toUpperCase()]],
+      details: [
+        ['الرقم الامتحاني', login.exam],
+        ['رقم الهاتف', login.phone],
+        ['رمز هذا الهاتف', dev.slice(1, 7).toUpperCase()],
+        ['مرتبط بهذا الهاتف منذ', locked ? fmtDay.format(login.lockedAt) : ''],
+      ],
       tips: [
-        'عند أول تسجيل لدى كل أستاذ يرتبط حسابك بهذا الهاتف. إذا غيّرت هاتفك أو مسحت بيانات المتصفح، اطلب من الأستاذ إلغاء ربط الهاتف القديم.',
+        locked
+          ? 'سجّلت حضورك من هذا الهاتف، فارتبط حسابك به: لا يمكن تسجيل الخروج منه أو الدخول بحساب آخر. إذا غيّرت هاتفك فاطلب من أستاذك السماح بهاتف جديد.'
+          : waiting
+            ? 'لديك تسجيل حضور لم يصل رده بعد، لذلك لا يمكن تسجيل الخروج الآن.'
+            : 'بعد أول تسجيل حضور يرتبط حسابك بهذا الهاتف، ولا يمكن بعدها تسجيل الخروج منه أو الدخول بحساب آخر.',
         'لا تمسح بيانات هذا الموقع من المتصفح، ففيها رمز هاتفك وتسجيلاتك المحفوظة.',
       ],
-      actions: [
-        { label: 'تعديل بيانات الدخول', icon: 'pencil', onClick: function () { showLogin(login); } },
-        { label: 'طريقة الاستخدام', icon: 'help', onClick: openHelp },
-        { label: 'تسجيل الخروج', icon: 'x', cls: 'ghost danger', onClick: confirmLogout },
-        { label: 'إغلاق', cls: 'primary', close: true },
-      ],
+      actions: actions,
     });
   }
 
@@ -178,14 +202,73 @@
       title: 'تسجيل الخروج',
       text: 'ستحتاج إلى إدخال الرقم الامتحاني ورقم الهاتف مرة أخرى. يبقى سجل حضورك في هذا الهاتف.',
       actions: [
-        { label: 'تسجيل الخروج', cls: 'primary', onClick: function () {
-          closeSheet();
-          login = null;
-          O.setMeta('login', null).catch(function () {});
-          showLogin();
-        } },
+        { label: 'تسجيل الخروج', cls: 'primary', onClick: logout },
         { label: 'رجوع', close: true },
       ],
+    });
+  }
+
+  function logout() {
+    // attendance may have been registered meanwhile, in another tab or in the background
+    O.changeMeta('login', function (l) { return l && l.lockedAt ? undefined : null; }).catch(function () { return null; }).then(function (l) {
+      useLogin(l);
+      if (login) return openProfile();
+      return showLogin();
+    });
+  }
+
+  // ------------------------------------------------------------------ the account on this phone
+
+  /** The sign-in saved on this phone, with a second copy: a phone short of space may drop the database, not this. */
+  function useLogin(l) {
+    login = l && l.exam ? l : null;
+    try { localStorage.setItem('hadir.phone', JSON.stringify({ dev: dev, login: login })); } catch (e) { /* private mode */ }
+  }
+
+  function phoneCopy() {
+    try { return JSON.parse(localStorage.getItem('hadir.phone')) || {}; } catch (e) { return {}; }
+  }
+
+  /** Another tab or the service worker may have changed it. */
+  function readLogin() {
+    return O.getMeta('login').then(function (l) {
+      if (l === undefined) return;
+      useLogin(l);
+      if (!login && view === 'home') showLogin();
+    }).catch(function () {});
+  }
+
+  /** Change the saved sign-in, unless another one was saved meanwhile. */
+  function updateLogin(mine, change) {
+    return O.changeMeta('login', function (l) {
+      return l && l.exam === mine.exam && l.phone === mine.phone ? Object.assign({}, l, change(l)) : undefined;
+    }).then(function (l) {
+      if (l !== undefined) useLogin(l); // undefined: this phone could not save it
+      if (view !== 'home') return;
+      if (login) renderHome();
+      else showLogin(); // signed out in another tab
+    });
+  }
+
+  function isRecent(at, ms) { return Math.abs(Date.now() - (at || 0)) < ms; } // abs: the phone's clock may have been corrected
+
+  /** login.lockedAt after the server's answer to a sign-in (r); `old`: the same student's saved sign-in. */
+  function lockFrom(r, old) {
+    if (r.bound === true) return (old && old.lockedAt) || Date.now();
+    if (r.bound === false) {
+      var seenAt = (old && old.seenAt) || 0;
+      // a teacher allowed a new phone after the last attendance from this one (r.now: the server's clock)
+      if (r.releasedAt && r.now - r.releasedAt < Date.now() - seenAt) return 0;
+      // the teacher's page sends the link a few seconds after accepting the scan
+      if (!isRecent(seenAt, 120000)) return 0;
+    }
+    return old ? old.lockedAt : undefined;
+  }
+
+  /** A scan of this student is on its way, so it may link the phone at any moment. */
+  function waitingScan() {
+    return items.some(function (i) {
+      return (i.status === 'queued' || i.status === 'sending' || i.status === 'sent') && i.ex && O.examKey(i.ex) === O.examKey(login.exam);
     });
   }
 
@@ -198,15 +281,24 @@
     RATE: 'محاولات كثيرة. انتظر بضع دقائق ثم حاول مرة أخرى.',
   };
 
+  /** Why this sign-in was refused, or '' for a connection problem. */
+  function loginError(code, owner) {
+    if (code === 'DEVICE_LOCKED' || code === 'ACCOUNT_BOUND') return O.errorText({ code: code, data: { name: owner } });
+    return LOGIN_ERRORS[code] || '';
+  }
+
   function heldItems() { return items.filter(function (i) { return i.status === 'held'; }); }
 
   /** The sign-in screen; `prefill` keeps what the student typed before (to correct a mistake). */
   function showLogin(prefill) {
+    var kept = !!(login && login.lockedAt);
+    if (kept) prefill = login; // only the phone number can be corrected
     closeSheet();
     stopScanner();
     $('login-exam').value = (prefill && prefill.exam) || '';
+    $('login-exam').readOnly = kept;
     $('login-phone').value = (prefill && prefill.phone) || '';
-    $('login-error').textContent = prefill && prefill.problem ? LOGIN_ERRORS[prefill.problem] || '' : '';
+    $('login-error').textContent = prefill && prefill.problem ? loginError(prefill.problem, prefill.owner) : '';
     $('login-held').hidden = !heldItems().length;
     $('login-cancel').hidden = !login;
     setLoginBusy(false);
@@ -229,29 +321,38 @@
     if (!O.phoneKey(phone)) { errEl.textContent = 'اكتب رقم هاتفك كاملاً، مثل 07701234567.'; return $('login-phone').focus(); }
     errEl.textContent = '';
     setLoginBusy(true);
-    O.studentLogin(CFG, exam, phone).then(function (r) {
-      return { exam: r.exam || exam, phone: phone, name: r.name || '', verified: true, phoneListed: r.phoneListed !== false, at: Date.now() };
+    O.studentLogin(CFG, exam, phone, dev).then(function (r) {
+      setLoginBusy(false);
+      return signedIn({ exam: r.exam || exam, phone: phone, name: r.name || '', verified: true, phoneListed: r.phoneListed !== false, at: Date.now(), checkedAt: Date.now() }, r);
     }, function (e2) {
-      if (LOGIN_ERRORS[e2.code]) { errEl.textContent = LOGIN_ERRORS[e2.code]; buzz('bad'); return null; }
+      setLoginBusy(false);
+      var text = loginError(e2.code, e2.data && e2.data.name);
+      if (!text && login && login.lockedAt) text = 'لا يوجد اتصال الآن. حاول مرة أخرى عند عودة الاتصال.';
+      if (text) {
+        errEl.textContent = text;
+        buzz('bad');
+        return null;
+      }
       // no connection (or a server not updated yet): keep the numbers; they are checked when the connection returns,
       // and every scan is checked by the teacher's device anyway
-      return { exam: exam, phone: phone, name: '', verified: false, at: Date.now() };
-    }).then(function (who) {
-      setLoginBusy(false);
-      if (!who) return null;
-      return signedIn(who);
+      return signedIn({ exam: exam, phone: phone, name: '', verified: false, at: Date.now() }, {});
     }).catch(function (e3) {
       console.error(e3);
-      setLoginBusy(false);
       errEl.textContent = 'حدث خطأ غير متوقع، حاول مرة أخرى.';
     });
   }
 
-  function signedIn(who) {
-    login = who;
-    return O.setMeta('login', login).catch(function () {}).then(function () {
+  /** `r`: the server's answer, or {} without a connection. */
+  function signedIn(who, r) {
+    return O.changeMeta('login', function (old) {
+      var same = old && old.exam && O.examKey(old.exam) === O.examKey(who.exam) ? old : null;
+      if (old && old.lockedAt && !same) return undefined; // attendance was registered meanwhile, in another tab
+      return Object.assign(who, { lockedAt: lockFrom(r, same), seenAt: same ? same.seenAt : undefined });
+    }).catch(function () { return who; }).then(function (l) {
+      useLogin(l);
       buzz('ok');
       show('home');
+      if (l !== who) return openProfile();
       var held = heldItems();
       if (held.length) return sendHeld(held);
       if (!login.verified) toast(LOCAL ? 'تم حفظ بياناتك. سيتم التحقق منها عند الاتصال بشبكة القاعة' : 'تم حفظ بياناتك. سيتم التحقق منها عند الاتصال بالإنترنت', 'info');
@@ -272,7 +373,7 @@
       busy = true;
       openSheet({ busy: true, title: 'جارٍ تسجيل حضورك…', text: 'يتم إرسال المسح المحفوظ' });
       return O.flush();
-    }).then(function () { return O.allItems(); }).then(function (list) {
+    }).then(readLogin).then(O.allItems).then(function (list) {
       items = list;
       var it = items.find(function (i) { return i.id === last.id; }) || last;
       if (it.status === 'queued') {
@@ -295,18 +396,27 @@
     });
   }
 
-  /** Check numbers saved without a connection; a wrong one is shown on the home screen. */
-  function verifyLogin() {
-    if (!login || login.verified || verifying || !CFG) return verifying;
+  /**
+   * Ask the server about the sign-in: numbers saved without a connection are checked at every chance, and an accepted
+   * sign-in every 10 minutes (or `every`, in ms): is the account still linked to this phone? A problem is shown on the
+   * home screen.
+   */
+  function verifyLogin(every) {
+    if (verifying) return verifying;
+    if (!login || !CFG) return Promise.resolve();
+    var pause = login.problem ? 40000 : login.verified ? 600000 : 0; // the server allows a few tries on one exam number
+    if (isRecent(login.checkedAt, Math.min(pause, every || pause))) return Promise.resolve();
     var mine = login;
-    verifying = O.studentLogin(CFG, mine.exam, mine.phone).then(function (r) {
-      if (login !== mine) return;
-      login = Object.assign({}, mine, { exam: r.exam || mine.exam, name: r.name || '', verified: true, phoneListed: r.phoneListed !== false, problem: null });
-      return O.setMeta('login', login).then(function () { if (view === 'home') renderHome(); });
+    verifying = O.studentLogin(CFG, mine.exam, mine.phone, dev).then(function (r) {
+      return updateLogin(mine, function (l) {
+        return { exam: r.exam || l.exam, name: r.name || l.name || '', verified: true, phoneListed: r.phoneListed !== false, checkedAt: Date.now(), problem: null, lockedAt: lockFrom(r, l) };
+      });
     }, function (e) {
-      if (login !== mine || (e.code !== 'NO_EXAM' && e.code !== 'BAD_PHONE')) return;
-      login = Object.assign({}, mine, { problem: e.code });
-      return O.setMeta('login', login).then(function () { if (view === 'home') renderHome(); });
+      if (['NO_EXAM', 'BAD_PHONE', 'DEVICE_LOCKED', 'ACCOUNT_BOUND'].indexOf(e.code) < 0) return null;
+      return updateLogin(mine, function (l) {
+        // with another phone number in the lists the account is still the one linked to this phone; otherwise it is not
+        return { problem: e.code, owner: e.data.name, checkedAt: Date.now(), lockedAt: e.code === 'BAD_PHONE' ? l.lockedAt : 0 };
+      });
     }).catch(function () {}).then(function () { verifying = null; });
     return verifying;
   }
@@ -322,12 +432,13 @@
   function renderInstall() {
     var dismissed = false;
     try { dismissed = !!localStorage.getItem('hadir.noInstall'); } catch (e) { dismissed = false; }
-    var showIt = !LOCAL && !isStandalone() && !dismissed && (installPrompt || isIOS());
+    // on an iPhone the icon opens a separate copy of the page: too late once the account is linked to this one
+    var showIt = !LOCAL && !isStandalone() && !dismissed && (installPrompt || (isIOS() && !(login && login.lockedAt)));
     $('install-card').hidden = !showIt;
     if (!showIt) return;
     $('install-text').textContent = installPrompt
       ? 'تفتحها بلمسة واحدة وتعمل حتى بدون إنترنت.'
-      : 'لتفتحها بسرعة وتعمل بدون إنترنت: اضغط زر المشاركة في المتصفح ثم «إضافة إلى الشاشة الرئيسية». يفضّل ذلك قبل أول تسجيل.';
+      : 'اضغط زر المشاركة في المتصفح ثم «إضافة إلى الشاشة الرئيسية»، ثم افتح «حاضر» من الأيقونة وسجّل حضورك منها دائماً. افعل ذلك قبل أول تسجيل حضور، لأن حسابك يرتبط بالمكان الذي سجّلت منه.';
     $('btn-install').hidden = !installPrompt;
   }
 
@@ -370,12 +481,17 @@
       $('me-sub').textContent = login.name ? 'الرقم الامتحاني ' + login.exam : 'لم يتم التحقق من بياناتك بعد';
       if (login.name) $('me-initials').textContent = initials(login.name);
       else $('me-initials').innerHTML = icon('user');
+      $('me-state').innerHTML = icon(login.lockedAt ? 'lock' : 'info');
     }
     $('check-card').hidden = !(login && login.problem);
     if (login && login.problem) {
+      $('check-title').textContent = login.problem === 'ACCOUNT_BOUND' ? 'حسابك مرتبط بهاتف آخر' : login.problem === 'DEVICE_LOCKED' ? 'هذا الهاتف مرتبط بطالب آخر' : 'تحقّق من بيانات دخولك';
       $('check-text').textContent = login.problem === 'BAD_PHONE'
         ? 'رقم الهاتف ' + login.phone + ' لا يطابق المسجّل مع رقمك الامتحاني ' + login.exam + ' لدى الأساتذة.'
-        : 'الرقم الامتحاني ' + login.exam + ' غير موجود في قوائم الأساتذة. تأكد من الرقم، أو راجع أستاذ المادة ليضيفك.';
+        : login.problem === 'NO_EXAM'
+          ? 'الرقم الامتحاني ' + login.exam + ' غير موجود في قوائم الأساتذة. تأكد من الرقم، أو راجع أستاذ المادة ليضيفك.'
+          : loginError(login.problem, login.owner);
+      $('btn-check').textContent = login.lockedAt ? 'تعديل رقم الهاتف' : 'تعديل بيانات الدخول';
     }
     $('scan-tip').textContent = LOCAL
       ? 'افتح تطبيق الكاميرا في هاتفك ووجّهه نحو الرمز الظاهر على شاشة الأستاذ وأنت متصل بشبكة القاعة'
@@ -447,7 +563,7 @@
       return saveItem(it).then(function () { return { ok: true }; });
     }, function (e) {
       if (O.RETRY[e.code]) return { offline: true, code: e.code };
-      return { error: { ok: false, code: e.code, message: O.SUBMIT_ERRORS[e.code] || 'تعذّر إرسال التسجيل' } };
+      return { error: { ok: false, code: e.code, message: O.errorText(e) } };
     });
   }
 
@@ -477,7 +593,8 @@
     }).catch(function () {});
   }
 
-  function showResult(it, res) {
+  /** `linked`: this attendance linked the account to the phone. */
+  function showResult(it, res, linked) {
     if (res && res.ok) {
       var T = {
         present: ['ok', 'circleCheck', 'تم تسجيل حضورك', 'وصل تسجيلك إلى الأستاذ.'],
@@ -488,17 +605,27 @@
       };
       var t = T[res.result] || T.present;
       buzz(res.result === 'pending' ? 'warn' : 'ok');
-      openSheet({ tone: t[0], icon: t[1], title: t[2], text: t[3], details: details(it, res), actions: [{ label: 'تم', cls: 'primary', close: true }] });
+      openSheet({
+        tone: t[0],
+        icon: t[1],
+        title: t[2],
+        text: t[3],
+        details: details(it, res),
+        tips: linked ? ['ارتبط حسابك بهذا الهاتف من الآن: سجّل حضورك منه دائماً، ولا يمكن تسجيل الخروج منه.'] : [],
+        actions: [{ label: 'تم', cls: 'primary', close: true }],
+      });
       return;
     }
     buzz('bad');
     var code = res && res.code;
     var rescan = ['EXPIRED', 'INVALID', 'PAUSED', 'UNKNOWN_SESSION', 'NOT_FOUND', 'BAD_REQUEST', 'INTERNAL'].indexOf(code) >= 0;
-    var relogin = ['NOT_LISTED', 'WRONG_PHONE', 'LOGIN_REQUIRED'].indexOf(code) >= 0;
+    // an account linked to this phone can only correct its phone number
+    var kept = !!(login && login.lockedAt);
+    var relogin = code === 'WRONG_PHONE' || (!kept && (code === 'NOT_LISTED' || code === 'LOGIN_REQUIRED'));
     var actions = rescan
       ? [{ label: 'إعادة المسح', cls: 'primary', icon: 'scan', onClick: function () { closeSheet(); openScanner(); } }, { label: 'إغلاق', close: true }]
       : relogin
-        ? [{ label: 'تعديل بيانات الدخول', cls: 'primary', icon: 'pencil', onClick: function () { showLogin(login); } }, { label: 'إغلاق', close: true }]
+        ? [{ label: kept ? 'تعديل رقم الهاتف' : 'تعديل بيانات الدخول', cls: 'primary', icon: 'pencil', onClick: function () { showLogin(login); } }, { label: 'إغلاق', close: true }]
         : [{ label: 'حسناً', cls: 'primary', close: true }];
     openSheet({ tone: 'bad', icon: 'circleX', title: 'لم يتم تسجيل الحضور', text: (res && res.message) || 'تعذّر التسجيل', details: details(it, res), actions: actions });
   }
@@ -549,12 +676,18 @@
     var o = O.applyResult(it, res);
     // scanning again in the same lecture: the history keeps how the first scan was recorded
     if (o === 'done' && res.result === 'already' && opts.before && opts.before.status === 'done' && opts.before.result) it.result = opts.before.result;
+    var p = Promise.resolve();
     // the teacher's list has this student: the name shown at the top (numbers saved without a connection)
     if ((o === 'done' || o === 'pending') && login && !login.name && res.student && res.student.name) {
-      login = Object.assign({}, login, { name: res.student.name, problem: null });
-      O.setMeta('login', login).catch(function () {});
+      p = updateLogin(login, function () { return { name: res.student.name, problem: null }; }).catch(function () {});
     }
-    var p = Promise.resolve();
+    var linked = false;
+    if (o === 'done' || o === 'pending') {
+      p = p.then(function () { return O.keepLogin(it, res); }).then(function (l) {
+        linked = !!(l && l.lockedAt && login && !login.lockedAt);
+        if (l) useLogin(l);
+      }).catch(function () {});
+    }
     if (opts.online && o === 'failed') {
       // a problem with this scan (old code, paused, ...): keep the list as it was
       var idx = items.indexOf(it);
@@ -570,8 +703,9 @@
     }
     return p.then(function () {
       renderHome();
-      showResult(it, res);
+      showResult(it, res, linked);
       if (o === 'done' || o === 'pending') setTimeout(flushNow, 800); // connected: send anything left
+      else if (res.code === 'DEVICE_LOCKED' || res.code === 'ACCOUNT_BOUND') verifyLogin(1);
       return null;
     });
   }
@@ -663,7 +797,7 @@
     if (flushing) return flushing;
     if (!CFG || !dev || busy) return Promise.resolve(null);
     flushing = O.flush().then(function (r) {
-      return O.allItems().then(function (list) {
+      return (r.changed.length ? readLogin() : Promise.resolve()).then(O.allItems).then(function (list) {
         // keep the objects the screen may be holding for items that did not change
         var mine = {};
         items.forEach(function (i) { mine[i.id] = i; });
@@ -693,7 +827,7 @@
   /** The service worker sent saved scans in the background: show what changed. */
   function reload(results) {
     if (busy || flushing) return;
-    O.allItems().then(function (list) {
+    readLogin().then(O.allItems).then(function (list) {
       if (busy || flushing) return;
       items = list;
       if (results.some(function (x) { return x.outcome === 'done'; })) toast('تم إرسال تسجيلك المحفوظ وقبوله', 'ok');
@@ -900,13 +1034,27 @@
     var qr = takeHashCode();
     Promise.all([O.getMeta('dev'), O.getMeta('login'), O.allItems(), O.getMeta('profile')]).then(function (v) {
       dev = v[0] || '';
-      login = v[1] && v[1].exam ? v[1] : null;
       items = v[2] || [];
+      var saved = v[1];
       var waits = [O.setMeta('cfg', CFG)];
       if (!dev) {
-        dev = O.randomId(24);
+        var copy = phoneCopy(); // the browser dropped the database: this is still the same phone
+        dev = copy.dev || O.randomId(24);
         waits.push(O.setMeta('dev', dev));
+        if (copy.dev && copy.login) {
+          saved = copy.login;
+          waits.push(O.setMeta('login', saved));
+        }
       }
+      if (saved && saved.exam && saved.lockedAt === undefined) {
+        // attendance registered before the account was kept on the phone (the history has the newest first)
+        var first = items.filter(function (i) { return i.status === 'done' && i.ex && O.examKey(i.ex) === O.examKey(saved.exam); }).pop();
+        if (first) {
+          saved = Object.assign({}, saved, { lockedAt: first.scannedAt || Date.now() });
+          waits.push(O.setMeta('login', saved));
+        }
+      }
+      useLogin(saved);
       if (v[3]) waits.push(O.setMeta('profile', null), O.setMeta('hints', null)); // the name chosen before the sign-in existed
       items.forEach(function (i) {
         if (i.status !== 'select') return;

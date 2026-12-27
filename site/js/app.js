@@ -381,7 +381,7 @@ import { examKey } from './core/arabic.js';
           <div class="features">
             <div class="feature"><ic name="refresh"/><div><b>رمز يتغيّر كل ثانيتين</b><small>تصوير الرمز وإرساله لطالب غائب لا ينفع</small></div></div>
             <div class="feature"><ic name="wifiOff"/><div><b>يعمل عند انقطاع الإنترنت</b><small>تُحفظ التسجيلات في هواتف الطلاب وتصل عند عودة الاتصال</small></div></div>
-            <div class="feature"><ic name="phone"/><div><b>هاتف واحد لكل طالب</b><small>يرتبط اسم الطالب بهاتفه لمنع التسجيل عن الآخرين</small></div></div>
+            <div class="feature"><ic name="phone"/><div><b>هاتف واحد لكل طالب</b><small>يبقى حساب الطالب على هاتفه، فلا يسجّل عن زميله</small></div></div>
             <div class="feature"><ic name="sheet"/><div><b>تقارير Excel</b><small>نسب الحضور والغياب والإنذارات لكل شعبة</small></div></div>
           </div>
         </div>
@@ -689,6 +689,19 @@ import { examKey } from './core/arabic.js';
     </modal>`,
   };
 
+  /** The student changed phones: the old one is no longer theirs. Resolves true when done. */
+  async function allowNewPhone(st) {
+    const yes = await ask({
+      title: 'السماح بهاتف جديد',
+      message: `سيستطيع ${st.name} الدخول من هاتف جديد، ويرتبط حسابه به بعد أول حضور. ولن يُقبل حضوره من الهاتف القديم بعدها. استخدم هذا إذا غيّر الطالب هاتفه أو مُسحت بيانات متصفحه.`,
+      okText: 'السماح بهاتف جديد',
+    });
+    if (!yes) return false;
+    await call('students:resetDevice', { id: st.id });
+    toast('يستطيع الطالب الآن الدخول من هاتف جديد', 'ok');
+    return true;
+  }
+
   // ---------------------------------------------------------------- student edit modal
   const StudentModal = {
     components: { Modal },
@@ -708,11 +721,8 @@ import { examKey } from './core/arabic.js';
           this.$emit('done');
         } finally { this.busy = false; }
       },
-      async resetDevice() {
-        if (!(await ask({ title: 'إلغاء ربط الهاتف', message: `سيتمكن ${this.student.name} من التسجيل من هاتف جديد. استخدم هذا إذا غيّر الطالب هاتفه أو مسح بيانات المتصفح.`, okText: 'إلغاء الربط' }))) return;
-        await call('students:resetDevice', { id: this.student.id });
-        toast('تم إلغاء ربط الهاتف', 'ok');
-        this.$emit('done');
+      async newPhone() {
+        if (await allowNewPhone(this.student)) this.$emit('done');
       },
       async remove() {
         if (!(await ask({ title: 'حذف الطالب', message: `سيتم حذف ${this.student.name} وكل سجلات حضوره. لا يمكن التراجع.`, okText: 'حذف', danger: true }))) return;
@@ -741,11 +751,11 @@ import { examKey } from './core/arabic.js';
         <div class="card card-pad row" style="background:#f8fafc">
           <ic name="phone" style="width:26px;height:26px;color:var(--muted)"/>
           <div class="grow">
-            <b>{{ student.deviceBound ? 'مرتبط بهاتف' : 'غير مرتبط بهاتف' }}</b>
-            <div class="muted small" v-if="student.deviceBound">منذ {{ F.dateShort(student.deviceBoundAt) }} · لا يُقبل حضوره إلا من هذا الهاتف</div>
-            <div class="muted small" v-else>سيرتبط تلقائياً بأول هاتف يسجّل منه</div>
+            <b>{{ student.deviceBound ? 'حسابه مرتبط بهاتفه' : 'لم يسجّل حضوره معك من هاتف بعد' }}</b>
+            <div class="muted small" v-if="student.deviceBound">منذ {{ F.dateShort(student.deviceBoundAt) }} · لا يُقبل حضوره إلا من هذا الهاتف، ولا يمكنه تسجيل الخروج منه</div>
+            <div class="muted small" v-else>سيرتبط حسابه بأول هاتف يسجّل منه. إذا كان مرتبطاً بهاتف قديم لدى أستاذ آخر فاسمح له بهاتف جديد</div>
           </div>
-          <button class="btn sm" v-if="student.deviceBound" @click="resetDevice"><ic name="unlink"/> إلغاء الربط</button>
+          <button class="btn sm" @click="newPhone"><ic name="unlink"/> السماح بهاتف جديد</button>
         </div>
       </div>
       <template #foot>
@@ -879,11 +889,8 @@ import { examKey } from './core/arabic.js';
         if (f) toast('تم تنزيل ملف Excel', 'ok');
       },
       after() { this.modal = null; this.editing = null; this.load(); refreshSections(); },
-      async resetDevice(st) {
-        if (!(await ask({ title: 'إلغاء ربط الهاتف', message: `سيتمكن ${st.name} من التسجيل من هاتف جديد.`, okText: 'إلغاء الربط' }))) return;
-        await call('students:resetDevice', { id: st.id });
-        toast('تم إلغاء ربط الهاتف', 'ok');
-        this.load();
+      async newPhone(st) {
+        if (await allowNewPhone(st)) this.load();
       },
       async removeStudent(st) {
         if (!(await ask({ title: 'حذف الطالب', message: `سيتم حذف ${st.name} وكل سجلات حضوره.`, okText: 'حذف', danger: true }))) return;
@@ -950,7 +957,7 @@ import { examKey } from './core/arabic.js';
                   <td @click.stop>
                     <div class="actions">
                       <button class="btn ghost sm icon" title="تعديل" @click="editing = st"><ic name="pencil"/></button>
-                      <button class="btn ghost sm icon" title="إلغاء ربط الهاتف" v-if="st.deviceBound" @click="resetDevice(st)"><ic name="unlink"/></button>
+                      <button class="btn ghost sm icon" title="السماح بهاتف جديد" v-if="st.deviceBound" @click="newPhone(st)"><ic name="unlink"/></button>
                       <button class="btn ghost sm icon" title="حذف" @click="removeStudent(st)"><ic name="trash"/></button>
                     </div>
                   </td>
@@ -1367,7 +1374,7 @@ import { examKey } from './core/arabic.js';
         <div class="card">
           <div class="card-head"><ic name="shield"/><h3>الحماية من التلاعب</h3></div>
           <div class="card-body">
-            <toggle v-model="set.deviceBinding" title="ربط كل طالب بهاتف واحد" desc="أول هاتف يسجّل به الطالب يصبح هاتفه. لا يمكن لطالب آخر التسجيل باسمه، ولا يمكن لهاتف واحد تسجيل طالبين."/>
+            <toggle v-model="set.deviceBinding" title="ربط كل طالب بهاتف واحد" desc="بعد أول حضور مقبول يبقى حساب الطالب على هاتفه: لا يمكنه تسجيل الخروج منه حتى لو أغلق الموقع، ولا يمكن لهاتف واحد تسجيل طالبين. وإذا غيّر الطالب هاتفه تسمح له أنت بهاتف جديد من صفحة الشعبة."/>
             <toggle v-model="set.webIpCheck" title="طالب واحد لكل جهاز في شبكة القاعة" desc="عند استخدام الخادم المحلي: إذا سجّل طالبان من نفس الجهاز (نفس عنوان الشبكة) في المحاضرة نفسها يُعلَّق الثاني حتى توافق عليه أو ترفضه."/>
           </div>
         </div>
@@ -1577,13 +1584,13 @@ import { examKey } from './core/arabic.js';
         <div class="card step"><div class="n">1</div><b>افتح الموقع</b><p>سجّل الدخول من حاسوب القاعة أو أي جهاز، واعرض الصفحة على الشاشة أو البروجكتر. يمكنك فتح حسابك من أكثر من جهاز وستظهر البيانات نفسها.</p></div>
         <div class="card step"><div class="n">2</div><b>صفحة الطالب</b><p>يفتح الطلاب رابط صفحة الطالب مرة واحدة (بمسح الرمز أدناه) ويضيفونها إلى الشاشة الرئيسية، فتعمل بعدها حتى بدون إنترنت.</p></div>
         <div class="card step"><div class="n">3</div><b>أخذ الحضور</b><p>اختر الشعبة واضغط «أخذ الحضور». يظهر رمز QR يتغير كل ثانيتين.</p></div>
-        <div class="card step"><div class="n">4</div><b>المسح</b><p>يسجّل الطالب دخوله في صفحة الطالب مرة واحدة بالرقم الامتحاني ورقم الهاتف، ثم يمسح الرمز. يُقبل حضوره إذا طابقا قائمة الشعبة، ويرتبط هاتفه بحسابه.</p></div>
+        <div class="card step"><div class="n">4</div><b>المسح</b><p>يسجّل الطالب دخوله في صفحة الطالب مرة واحدة بالرقم الامتحاني ورقم الهاتف، ثم يمسح الرمز. يُقبل حضوره إذا طابقا قائمة الشعبة، ويبقى حسابه بعدها على هذا الهاتف ولا يمكنه تسجيل الخروج منه.</p></div>
       </div>
       <div class="steps-grid" style="margin-bottom:18px" v-else>
         <div class="card step"><div class="n">1</div><b>شغّل الخادم</b><p>شغّل ملف «Start-Hadir» على الحاسوب واترك نافذته مفتوحة طوال المحاضرة. هذه الصفحة تعمل من الحاسوب نفسه.</p></div>
         <div class="card step"><div class="n">2</div><b>شبكة واحدة</b><p>اربط الحاسوب وهواتف الطلاب بنفس الواي فاي، أو شغّل نقطة اتصال من هاتفك واربط بها الجميع. لا تحتاج رصيد إنترنت.</p></div>
         <div class="card step"><div class="n">3</div><b>أخذ الحضور</b><p>اختر الشعبة واضغط «أخذ الحضور»، واعرض الرمز على البروجكتر.</p></div>
-        <div class="card step"><div class="n">4</div><b>المسح بالكاميرا</b><p>يمسح الطالب الرمز بكاميرا هاتفه فتفتح صفحة الطالب. في أول مرة يسجّل دخوله بالرقم الامتحاني ورقم الهاتف كما في قائمة الشعبة.</p></div>
+        <div class="card step"><div class="n">4</div><b>المسح بالكاميرا</b><p>يمسح الطالب الرمز بكاميرا هاتفه فتفتح صفحة الطالب. في أول مرة يسجّل دخوله بالرقم الامتحاني ورقم الهاتف كما في قائمة الشعبة، ثم يبقى حسابه على هذا الهاتف.</p></div>
       </div>
 
       <div class="grid-2" style="align-items:start">
@@ -1626,8 +1633,10 @@ import { examKey } from './core/arabic.js';
             <p>1) تأكد أن الهاتف والحاسوب على نفس الشبكة. 2) عند أول تشغيل يسأل ويندوز عن السماح لـ Python بالشبكة: اختر «سماح» للشبكات الخاصة والعامة. إذا رفضتها سابقاً: لوحة التحكم ← جدار حماية Windows ← السماح لتطبيق ← فعّل Python للنوعين. 3) بعض شبكات الجامعات تمنع اتصال الأجهزة ببعضها، استخدم نقطة اتصال أو راوتر خاصاً بالقاعة. 4) إذا لم تفتح الصفحة اطلب من الطالب إيقاف بيانات الهاتف مؤقتاً.</p></details>
           <details><summary>عدد الطلاب كبير ونقطة الاتصال لا تقبل الجميع</summary>
             <p>نقطة الاتصال في ويندوز تقبل 8 أجهزة فقط، ونقطة اتصال الهاتف تقبل غالباً نحو 10 أجهزة. للشعب الكبيرة استخدم راوتر واي فاي عادياً (لا يحتاج اشتراك إنترنت) يتصل به الحاسوب والطلاب.</p></details>
-          <details><summary>طالب غيّر هاتفه أو مسح بيانات المتصفح</summary>
-            <p>افتح الشعبة ثم اضغط أيقونة إلغاء الربط بجانب اسم الطالب، فيرتبط اسمه بأول هاتف يسجّل منه بعد ذلك.</p></details>
+          <details><summary>هل يستطيع الطالب تسجيل الخروج والدخول بحساب زميله؟</summary>
+            <p>لا. بعد أول حضور مقبول يختفي زر تسجيل الخروج من صفحة الطالب ويبقى حسابه على الهاتف حتى لو أغلق الموقع وفتحه من جديد. ويرفض النظام دخول أي طالب آخر من الهاتف نفسه، كما يرفض دخول الطالب من هاتف آخر، وذلك لدى كل الأساتذة الذين يفعّلون «ربط كل طالب بهاتف واحد».</p></details>
+          <details><summary>طالب غيّر هاتفه، أو يظهر له أن حسابه مرتبط بهاتف آخر</summary>
+            <p>افتح الشعبة واضغط أيقونة «السماح بهاتف جديد» بجانب اسم الطالب (أو من زر التعديل إذا لم يسجّل معك من قبل)، فيدخل من هاتفه الجديد ويرتبط به بعد أول حضور. وقبل ذلك تأكد أنه يفتح صفحة الطالب من المتصفح نفسه الذي سجّل منه أول مرة، فالمتصفح الآخر ووضع التصفح الخاص ومسح بيانات المتصفح يجعل الهاتف يبدو جديداً. وفي الآيفون تختلف أيقونة الشاشة الرئيسية عن متصفح Safari، وقد يمسح Safari بيانات الموقع إذا لم يُفتح مدة أسبوع، لذلك يُفضّل أن يضيف طلاب الآيفون الصفحة إلى الشاشة الرئيسية قبل أول حضور ويسجّلوا منها دائماً.</p></details>
           <details><summary>طالب ليس لديه هاتف</summary>
             <p>في شاشة أخذ الحضور اضغط على اسمه في القائمة لتسجيله حاضراً يدوياً. ويمكنك تعديل أي حالة لاحقاً من صفحة المحاضرة.</p></details>
           <details><summary>استخدام شاشة عرض ثانية (بروجكتر)</summary>
@@ -1802,7 +1811,7 @@ import { examKey } from './core/arabic.js';
               <input class="input search" style="height:34px;flex:1;min-width:120px" v-model="q" placeholder="بحث">
             </div>
             <div class="roster-list">
-              <div v-if="!live.students.length" class="empty small">لا توجد أسماء في هذه الشعبة. سيظهر للطالب طلب اختيار اسمه ولن يجد قائمة.</div>
+              <div v-if="!live.students.length" class="empty small">لا توجد أسماء في هذه الشعبة، ولن يُقبل تسجيل أي طالب حتى تضيف القائمة.</div>
               <div v-for="s in list" :key="s.id" class="r-item" :class="[statusOf(s), { flash: S.flash[s.id] }]" @click="toggle(s)" :title="'اضغط لتسجيله ' + (statusOf(s) === 'present' ? 'غائباً' : 'حاضراً') + ' يدوياً'">
                 <span class="tick"><ic :name="statusOf(s) === 'pending' ? 'hourglass' : 'check'"/></span>
                 <span class="grow">{{ s.name }}</span>

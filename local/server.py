@@ -29,7 +29,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, unquote
 
-VERSION = '2.1.0'
+VERSION = '2.2.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
 USERNAME_RE = re.compile(r'^[a-z0-9_.\-\u0621-\u064a\u0660-\u0669]{3,32}$')
 CODE_RE = re.compile(r'^[A-Za-z0-9]{8}$')
@@ -122,6 +122,16 @@ class Limiter:
         if len(self.b) > 20000:
             self.b = {k: v for k, v in self.b.items() if v[0] > t - 3600000}
         return hits <= limit
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+def sub(d, k):
+    """The object stored under a key of a document, or an empty one."""
+    v = d.get(k) if isinstance(d, dict) else None
+    return v if isinstance(v, dict) else {}
 
 
 def clean(text, max_len):
@@ -222,7 +232,7 @@ class Api:
     def __init__(self, store):
         self.s = store
         self.limits = Limiter()
-        self._students = (None, {})
+        self._roster = (None, {}, {}, set())
 
     # -- helpers
     def auth(self, token):
@@ -441,7 +451,7 @@ class Api:
         if not (isinstance(code, str) and CODE_RE.match(code) and isinstance(sid, str) and SID_RE.match(sid) and kind in ('scan', 'claim')
                 and isinstance(device, str) and DEVICE_RE.match(device) and isinstance(body, dict)):
             raise ApiError('BAD_REQUEST')
-        body = {k: v for k, v in body.items() if k not in ('ch', 'ip')}
+        body = {k: v for k, v in body.items() if k not in ('ch', 'ip', 'host')}
         text = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
         if len(text.encode('utf-8')) > 4000:
             raise ApiError('BAD_REQUEST')
@@ -453,6 +463,13 @@ class Api:
             raise ApiError('RATE')
         if self.s.one('select count(*) n from scans where account_id = ? and result is null', (a['id'],))['n'] >= 3000:
             raise ApiError('FULL')
+        # the phone of one student cannot register another one, whichever teacher linked it
+        ex = exam_key(str(body.get('ex') or '')[:80])
+        if ex and a['id'] not in self.roster()[2]:
+            self.phone_state(ex, phone_key(str(body.get('ph') or '')[:40]), body.get('dev') or device, ctx.get('host'))
+        if ctx.get('host'):
+            body['host'] = ctx['host']
+            text = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
         receipt = secrets.token_hex(8)
         cur = self.s.run('insert into scans (account_id, sid, kind, body, device, ip, receipt, received_at) values (?,?,?,?,?,?,?,?)',
                          (a['id'], sid, kind, text, device, ctx.get('ip'), receipt, t))
@@ -495,43 +512,90 @@ class Api:
             n += cur.rowcount
         return {'n': n}
 
-    def students_by_exam(self):
-        """{exam key: [student doc, ...]} of every teacher on this server, rebuilt when the documents change."""
+    def roster(self):
+        """Students of every teacher on this server: ({exam: [entry]}, {phone id: [entry]}, teachers who turned the
+        "one phone per student" setting off). Rebuilt when the documents change."""
         row = self.s.one("select (select v from meta where k = 'rev') rev, (select count(*) from docs) n")
         stamp = (row['rev'], row['n'])
-        if self._students[0] != stamp:
-            index = {}
-            for r in self.s.all("select data from docs where key like 'stu:%' and deleted = 0 order by updated_at desc"):
-                try:
-                    d = json.loads(r['data'])
-                except ValueError:
+        if self._roster[0] != stamp:
+            exams, phones, loose = {}, {}, set()
+            for r in self.s.all("select account_id, data from docs where key = 'acct'"):
+                if sub(json.loads(r['data']), 'settings').get('deviceBinding') is False:
+                    loose.add(r['account_id'])
+            for r in self.s.all("select account_id, data from docs where key like 'stu:%' and deleted = 0 order by updated_at desc"):
+                d = json.loads(r['data'])
+                ex = exam_key(d.get('studentNo'))
+                if not ex:
                     continue
-                k = exam_key(d.get('studentNo')) if isinstance(d, dict) else ''
-                if k:
-                    index.setdefault(k, []).append(d)
-            self._students = (stamp, index)
-        return self._students[1]
+                link = sub(sub(d, 'devices'), 'lan') if r['account_id'] not in loose else {}
+                e = {'name': d.get('name'), 'exam': d.get('studentNo'), 'ex': ex, 'ph': phone_key(d.get('phone')),
+                     'link': link if link.get('id') else None, 'released': sub(d, 'released')}
+                exams.setdefault(ex, []).append(e)
+                if e['link']:
+                    phones.setdefault(str(link['id']), []).append(e)
+            self._roster = (stamp, exams, phones, loose)
+        return self._roster[1:]
+
+    def released(self, e):
+        """Did any teacher allow this student a new phone after this link was made? (hadir__released in hadir.sql)"""
+        link = e['link']
+        for o in self.roster()[0].get(e['ex'], []):
+            if e['ph'] and o['ph'] not in ('', e['ph']):
+                continue
+            at, old = num(o['released'].get('at')), sub(o['released'], 'lan')
+            if at > 0 and num(link.get('at')) <= at and (
+                    not old.get('id')  # no phone was linked in that list: every older link goes
+                    or old['id'] == link['id']  # this phone was removed
+                    or num(link.get('at')) < num(old.get('at'))):  # a phone from before the removed one
+                return True
+        return False
+
+    def phone_state(self, ex, ph, dev, host):
+        """One phone per student over all lists (hadir__phone_state in hadir.sql): is this phone linked to this student?
+        DEVICE_LOCKED or ACCOUNT_BOUND when one of them is linked to another. releasedAt: when a teacher allowed the
+        student a new phone after this one."""
+        exams, phones, _ = self.roster()
+        links = [e for e in phones.get(str(dev), []) if not self.released(e)]
+        if any(e['ex'] == ex for e in links):
+            return {'bound': True}
+        if links:
+            raise ApiError('DEVICE_LOCKED', name=links[-1]['name'])
+        for e in exams.get(ex, []):
+            # a phone has a separate id for each address of this PC, so links made through another address say nothing
+            if ph and e['ph'] == ph and e['link'] and e['link'].get('host', host) == host and not self.released(e):
+                raise ApiError('ACCOUNT_BOUND')
+        freed = [num(o['released'].get('at')) for o in exams.get(ex, []) if sub(o['released'], 'lan').get('id') == dev]
+        return {'bound': False, 'releasedAt': max(freed, default=None)}
 
     def fn_student_login(self, p, ctx):
         """The student page signs in with the exam number and phone of a teacher's list (see hadir_student_login)."""
         ex = exam_key(str(p.get('p_exam') or '')[:80])
         ph = phone_key(str(p.get('p_phone') or '')[:40])
+        dev = p.get('p_dev')
         ip = ctx.get('ip') or '-'
         if not ex or len(ex) > 40:
             raise ApiError('BAD_INPUT')
+        state, conflict = {}, None
+        if isinstance(dev, str) and DEVICE_RE.match(dev):
+            try:
+                state = self.phone_state(ex, ph, dev, ctx.get('host'))
+            except ApiError as e:
+                conflict = e
         lim = self.limits
-        if (lim.full('bad:' + ip, 60, 600000) or not lim.hit('ip:' + ip, 300, 600000)
-                or not lim.hit('exam:' + ex, 15, 600000)):
+        # a phone already linked to this student is not guessing numbers: it only asks whether it is still linked
+        if not state.get('bound') and (lim.full('bad:' + ip, 60, 600000) or not lim.hit('ip:' + ip, 300, 600000)
+                                       or not lim.hit('exam:' + ex, 15, 600000)):
             raise ApiError('RATE')
-        found = self.students_by_exam().get(ex, [])
-        hit = next((d for d in found if ph and phone_key(d.get('phone')) == ph), None)
-        if hit:
-            return {'ok': True, 'name': hit.get('name'), 'exam': hit.get('studentNo'), 'phoneListed': True, 'now': now_ms()}
-        open_ = next((d for d in found if not phone_key(d.get('phone'))), None)
-        if open_:
-            return {'ok': True, 'name': open_.get('name'), 'exam': open_.get('studentNo'), 'phoneListed': False, 'now': now_ms()}
-        lim.hit('bad:' + ip, 10 ** 9, 600000)
-        raise ApiError('BAD_PHONE' if found else 'NO_EXAM')
+        found = self.roster()[0].get(ex, [])
+        hit = next((e for e in found if ph and e['ph'] == ph), None)
+        who = hit or next((e for e in found if not e['ph']), None)
+        if not who:
+            lim.hit('bad:' + ip, 10 ** 9, 600000)
+            raise ApiError('BAD_PHONE' if found else 'NO_EXAM')
+        if conflict:
+            raise conflict
+        return {'ok': True, 'name': who['name'], 'exam': who['exam'], 'phoneListed': bool(hit),
+                'bound': state.get('bound'), 'releasedAt': state.get('releasedAt'), 'now': now_ms()}
 
     def call(self, name, params, ctx):
         fn = getattr(self, 'fn_' + name, None) if re.match(r'^[a-z_]{2,30}$', name or '') else None
@@ -560,6 +624,12 @@ class Handler(BaseHTTPRequestHandler):
     def client_ip(self):
         ip = self.client_address[0]
         return ip[7:] if ip.startswith('::ffff:') else ip
+
+    def own_address(self):
+        """The address of this PC the phone connected to. It is part of the page's address, so the browser keeps a separate
+        storage (and phone id) for each one: it changes when the PC joins another network."""
+        ip = self.connection.getsockname()[0]
+        return '%s:%d' % (ip[7:] if ip.startswith('::ffff:') else ip, self.server.server_port)
 
     def is_local(self):
         return self.client_ip() in ('127.0.0.1', '::1')
@@ -610,7 +680,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'error': 'LOCAL_ONLY'}, 403)
         try:
             params = json.loads(raw.decode('utf-8') or '{}')
-            return self.send_json(self.server.api.call(name, params, {'ip': self.client_ip()}))
+            return self.send_json(self.server.api.call(name, params, {'ip': self.client_ip(), 'host': self.own_address()}))
         except ApiError as e:
             out = {'error': e.code}
             out.update(e.extra)

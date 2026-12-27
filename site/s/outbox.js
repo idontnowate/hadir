@@ -13,13 +13,21 @@
     BAD_REQUEST: 'رمز غير صالح. امسح الرمز الظاهر على شاشة الأستاذ',
     NOT_FOUND: 'لم يعد هذا التسجيل موجوداً على الخادم. امسح رمز الحضور مرة أخرى',
     OLD: 'مضى وقت طويل على هذا التسجيل دون رد من جهاز الأستاذ',
+    // one phone per student: this phone, or this account, was used for attendance before
+    DEVICE_LOCKED: 'هذا الهاتف مرتبط بحساب {name} لأنه سجّل حضوره منه، ولا يمكن استخدامه لحساب طالب آخر. إذا كان الهاتف لك فراجع الأستاذ.',
+    ACCOUNT_BOUND: 'هذا الحساب مرتبط بهاتف آخر سُجّل الحضور منه. إذا كان هذا هاتفك نفسه فافتح الصفحة من المكان الذي سجّلت منه أول مرة (المتصفح نفسه أو أيقونة «حاضر»). وإذا غيّرت هاتفك أو مُسحت بياناته فاطلب من أستاذك السماح بهاتف جديد.',
   };
   var dbPromise = null;
 
-  function err(code) {
+  function err(code, data) {
     var e = new Error(code);
     e.code = code;
+    e.data = data || {};
     return e;
+  }
+
+  function errorText(e) {
+    return (SUBMIT_ERRORS[e.code] || 'تعذّر إرسال التسجيل').replace('{name}', (e.data && e.data.name) || 'طالب آخر');
   }
 
   function openDb() {
@@ -62,6 +70,23 @@
   function delItem(id) { return run('items', 'readwrite', function (os) { os.delete(id); }); }
   function getMeta(k) { return run('meta', 'readonly', function (os) { return os.get(k); }).then(function (r) { return r ? r.v : undefined; }); }
   function setMeta(k, v) { return run('meta', 'readwrite', function (os) { os.put({ k: k, v: v }); }); }
+  /**
+   * Change a saved value in one step (another tab or the service worker may write it too). `fn` gets the saved value and
+   * returns the new one, or undefined to leave it. Resolves the value that is saved now.
+   */
+  function changeMeta(k, fn) {
+    var now;
+    return run('meta', 'readwrite', function (os) {
+      var req = os.get(k);
+      req.onsuccess = function () {
+        now = req.result ? req.result.v : undefined;
+        var next = fn(now);
+        if (next === undefined) return;
+        now = next;
+        os.put({ k: k, v: next });
+      };
+    }).then(function () { return now; });
+  }
 
   /** Keep at most 80 finished items; unsent ones are never dropped. */
   function trim(items) {
@@ -105,6 +130,11 @@
     return latinDigits(s).replace(/[\s\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').slice(0, 40);
   }
 
+  /** The form exam numbers are compared in (the same rule as examKey in js/core/arabic.js). */
+  function examKey(s) {
+    return cleanExam(s).replace(/[-_/\\.]/g, '').toLowerCase();
+  }
+
   /** The last 10 digits of a phone number: 07701234567, 7701234567 and +964 770 123 4567 are the same number. */
   function phoneKey(s) {
     var d = latinDigits(s).replace(/\D/g, '');
@@ -141,7 +171,7 @@
         return res.text().then(function (t) {
           var body = null;
           try { body = JSON.parse(t); } catch (e) { body = null; }
-          if (body && typeof body === 'object' && typeof body.error === 'string') throw err(body.error);
+          if (body && typeof body === 'object' && typeof body.error === 'string') throw err(body.error, body);
           if (!res.ok || !body || typeof body !== 'object') throw err(res.status === 404 ? 'NO_SCHEMA' : 'SERVER');
           return body;
         });
@@ -156,10 +186,12 @@
   function submitScan(cfg, it, ctx, queued) {
     var now = Date.now();
     var body = { step: it.step, tok: it.tok, dev: ctx.dev, queued: !!queued, scannedAt: it.scannedAt, sentAt: now };
-    var ex = it.ex || ctx.ex;
-    var ph = it.ex ? it.ph : ctx.ph;
-    if (ex) body.ex = String(ex).slice(0, 40);
-    if (ph) body.ph = String(ph).slice(0, 20);
+    if (!it.ex && ctx.ex) { // saved before signing in
+      it.ex = ctx.ex;
+      it.ph = ctx.ph;
+    }
+    if (it.ex) body.ex = String(it.ex).slice(0, 40);
+    if (it.ph) body.ph = String(it.ph).slice(0, 20);
     return rpc(cfg, 'submit', { p_code: it.acct, p_sid: it.sid, p_kind: 'scan', p_body: body, p_device: ctx.dev }).then(function (r) {
       it.scanId = r.id;
       it.receipt = r.receipt;
@@ -171,11 +203,20 @@
   }
 
   /**
-   * Sign in with the exam number and phone of the deanship list. Resolves {ok, name, exam, phoneListed};
-   * rejects with code NO_EXAM, BAD_PHONE, BAD_INPUT, RATE, or a connection problem (OFFLINE, SERVER, NO_SCHEMA).
+   * Sign in with the exam number and phone of the deanship list. Resolves {ok, name, exam, phoneListed, bound, releasedAt,
+   * now}: bound tells whether this phone (dev) is linked to this student since an earlier attendance, releasedAt when a
+   * teacher allowed the student a new phone instead of it. Rejects with code NO_EXAM, BAD_PHONE, BAD_INPUT, RATE,
+   * DEVICE_LOCKED (another student's phone), ACCOUNT_BOUND (the account is linked to another phone), or a connection
+   * problem (OFFLINE, SERVER, NO_SCHEMA).
    */
-  function studentLogin(cfg, exam, phone) {
-    return rpc(cfg, 'student_login', { p_exam: cleanExam(exam), p_phone: phoneKey(phone) }, 12000).then(function (r) {
+  function studentLogin(cfg, exam, phone, dev) {
+    var ask = function (more) {
+      return rpc(cfg, 'student_login', Object.assign({ p_exam: cleanExam(exam), p_phone: phoneKey(phone) }, more), 12000);
+    };
+    return ask({ p_dev: dev }).catch(function (e) {
+      if (e.code !== 'NO_SCHEMA') throw e;
+      return ask({}); // a database from before the phone lock does not know p_dev
+    }).then(function (r) {
       if (!r.ok) throw err('SERVER');
       return r;
     });
@@ -220,6 +261,19 @@
     return o;
   }
 
+  /**
+   * Once attendance is accepted from this phone the account stays on it (login.lockedAt): no sign-out and no other account,
+   * also after closing the page. `bound` false: the teacher does not link students to phones, or has not approved yet.
+   * Resolves the saved sign-in.
+   */
+  function keepLogin(it, res) {
+    var keep = !!res && !!res.ok && (res.bound === undefined ? outcome(res) === 'done' : res.bound === true);
+    return changeMeta('login', function (login) {
+      if (!keep || !login || !login.exam || !it.ex || examKey(it.ex) !== examKey(login.exam)) return undefined;
+      return Object.assign({}, login, { lockedAt: login.lockedAt || Date.now(), seenAt: Date.now(), problem: null });
+    });
+  }
+
   function withLock(fn) {
     var locks = root.navigator && root.navigator.locks;
     if (locks && locks.request) return locks.request('hadir-outbox', fn);
@@ -255,7 +309,7 @@
             if (RETRY[e.code]) { out.offline = true; return null; }
             it.status = 'failed';
             it.code = e.code;
-            it.message = SUBMIT_ERRORS[e.code] || 'تعذّر إرسال التسجيل';
+            it.message = errorText(e);
             out.changed.push(it.id);
             return putItem(it).then(function () { return sendNext(k + 1); });
           });
@@ -275,7 +329,7 @@
             var o = applyResult(it, res);
             out.changed.push(it.id);
             out.results.push({ id: it.id, outcome: o });
-            return putItem(it).then(function () { return checkNext(k + 1); });
+            return putItem(it).then(function () { return keepLogin(it, res); }).then(function () { return checkNext(k + 1); });
           }, function (e) {
             if (e.code === 'NOT_FOUND') {
               it.status = 'failed';
@@ -305,12 +359,14 @@
   root.HadirOutbox = {
     RETRY: RETRY,
     SUBMIT_ERRORS: SUBMIT_ERRORS,
+    errorText: errorText,
     openDb: openDb,
     allItems: allItems,
     putItem: putItem,
     delItem: delItem,
     getMeta: getMeta,
     setMeta: setMeta,
+    changeMeta: changeMeta,
     randomId: randomId,
     parseCode: parseCode,
     looksLikeHadir: looksLikeHadir,
@@ -319,7 +375,9 @@
     submitScan: submitScan,
     studentLogin: studentLogin,
     cleanExam: cleanExam,
+    examKey: examKey,
     phoneKey: phoneKey,
+    keepLogin: keepLogin,
     fetchResult: fetchResult,
     applyResult: applyResult,
     outcome: outcome,
