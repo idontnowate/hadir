@@ -29,7 +29,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, unquote
 
-VERSION = '2.2.0'
+VERSION = '2.2.1'
 HERE = os.path.dirname(os.path.abspath(__file__))
 USERNAME_RE = re.compile(r'^[a-z0-9_.\-\u0621-\u064a\u0660-\u0669]{3,32}$')
 CODE_RE = re.compile(r'^[A-Za-z0-9]{8}$')
@@ -616,6 +616,8 @@ TYPES = {'.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; char
 class Handler(BaseHTTPRequestHandler):
     server_version = 'Hadir/' + VERSION
     protocol_version = 'HTTP/1.1'
+    wbufsize = -1  # an answer leaves in one piece: in two, the phone waits 40 ms for the second
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
         if self.server.verbose:
