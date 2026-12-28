@@ -4,10 +4,13 @@ const CACHE = `hadir-teacher-${self.HADIR_BUILD}`;
 const ASSETS = [
   './', 'index.html', 'projector.html', 'manifest.webmanifest', 'config.js',
   'css/app.css',
-  'js/app.js', 'js/api.js', 'js/icons.js', 'js/pwa.js', 'js/projector.js', 'js/qr.js', 'js/remote.js', 'js/sync.js', 'js/idb.js', 'js/xlsx.js',
-  'js/core/model.js', 'js/core/evaluator.js', 'js/core/tokens.js', 'js/core/util.js', 'js/core/arabic.js', 'js/core/sha256.js',
+  'js/app.js', 'js/api.js', 'js/dept.js', 'js/icons.js', 'js/pwa.js', 'js/projector.js', 'js/qr.js', 'js/remote.js', 'js/sync.js', 'js/idb.js', 'js/xlsx.js',
+  'js/ui/store.js', 'js/ui/parts.js', 'js/ui/print.js',
+  'js/views/auth.js', 'js/views/shell.js', 'js/views/home.js', 'js/views/section.js', 'js/views/students.js', 'js/views/codes.js', 'js/views/live.js',
+  'js/views/reports.js', 'js/views/dept.js', 'js/views/forms.js', 'js/views/settings.js', 'js/views/help.js',
+  'js/core/absence.js', 'js/core/dept.js', 'js/core/model.js', 'js/core/evaluator.js', 'js/core/tokens.js', 'js/core/util.js', 'js/core/arabic.js', 'js/core/sha256.js',
   'vendor/vue.global.prod.js', 'vendor/qrcode.mjs', 'vendor/exceljs.min.js',
-  'fonts/cairo-arabic-wght-normal.woff2', 'fonts/cairo-latin-wght-normal.woff2',
+  'fonts/cairo-arabic-wght-normal.woff2', 'fonts/cairo-latin-wght-normal.woff2', 'fonts/reem-kufi-arabic-wght-normal.woff2',
   'assets/logo.svg', 'assets/icon-192.png', 'assets/icon-512.png', 'assets/apple-touch-icon.png',
 ];
 

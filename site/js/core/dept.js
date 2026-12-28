@@ -93,7 +93,7 @@ export class DeptData {
       const own = closed.filter((l) => l.sectionId === sec.id);
       const sum = own.reduce((m, l) => ({ here: m.here + l.here, all: m.all + l.all }), { here: 0, all: 0 });
       return { id: sec.id, label: sectionLabel(sec), name: sec.name, shift: sec.shift, stage: sec.stage || '', grp: sec.grp || null, students, stats, levels,
-        count: students.length, sessions: own.length, ...sum, pct: pct(sum.here, sum.all), lastAt: own.reduce((m, l) => Math.max(m, l.at), 0) || null, planned: td.rulesOf(sec).planned };
+        count: students.length, sessions: own.length, ...sum, pct: pct(sum.here, sum.all), lastAt: own.reduce((m, l) => Math.max(m, l.at), 0) || null, rules: td.rulesOf(sec) };
     });
     const levels = emptyLevels();
     for (const s of sections) for (const k of Object.keys(levels)) levels[k] += s.levels[k];
@@ -141,7 +141,7 @@ export class DeptData {
           if (!x.phone && st.phone) x.phone = st.phone;
           if (!x.stage && sec.stage) x.stage = sec.stage;
           const c = stats[st.id];
-          x.items.push({ ...who, id: st.id, sectionId: sec.id, section: sec.label, stage: sec.stage, stats: c });
+          x.items.push({ ...who, id: st.id, sectionId: sec.id, section: sec.label, stage: sec.stage, rules: sec.rules, stats: c });
           if (LEVELS[c.level].rank > x.rank) Object.assign(x, { rank: LEVELS[c.level].rank, level: c.level });
         }
       }

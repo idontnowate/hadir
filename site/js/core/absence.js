@@ -82,6 +82,11 @@
     return sanitizeRules(r);
   }
 
+  /** The rules in one sentence. */
+  function rulesText(r) {
+    return [r.notice && `تنبيه عند ${r.notice}%`, r.first && `إنذار أولي عند ${r.first}%`, `إنذار نهائي عند ${r.final}%`, `رسوب بالغياب فوق ${r.fail}% بلا عذر أو ${r.excused}% مع العذر`].filter(Boolean).join('، ');
+  }
+
   const round1 = (v) => Math.round(v * 10) / 10;
 
   /**
@@ -109,5 +114,17 @@
     return { base, pct: round1(share(absent)), allPct: round1(share(all)), left, level };
   }
 
-  root.HadirAbsence = { DEFAULT_RULES, PRESETS, LEVELS, sanitizeRules, savedRules, percentsOf, rulesFor, judge };
+  /** At which absence without an excuse each level begins, in a term of `rules.planned` lectures: {notice: 2, final: 3, fail: 4}. A level that is jumped over is left out. */
+  function thresholds(rules) {
+    const out = {};
+    const held = rules.planned || 0;
+    let rank = LEVELS.ok.rank;
+    for (let n = 1; n <= held && !out.fail; n++) {
+      const { level } = judge({ held, absent: n }, rules);
+      if (LEVELS[level].rank > rank) { out[level] = n; rank = LEVELS[level].rank; }
+    }
+    return out;
+  }
+
+  root.HadirAbsence = { DEFAULT_RULES, PRESETS, LEVELS, sanitizeRules, savedRules, percentsOf, rulesFor, rulesText, judge, thresholds };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

@@ -1,7 +1,7 @@
 /* تصدير سجلات الحضور إلى Excel واستيراد أسماء الطلاب (مكتبة ExcelJS تُحمَّل عند الحاجة فقط). */
 import { cleanText, sectionLabel } from './core/util.js';
 import { toLatinDigits } from './core/arabic.js';
-import { cleanCode, LEVELS } from './core/model.js';
+import { cleanCode, LEVELS, rulesText } from './core/model.js';
 
 let lib = null;
 function loadExcel() {
@@ -379,11 +379,6 @@ function addSectionSheet(wb, used, { td, account, section, identity }) {
   return ws;
 }
 
-/** The absence rules in one sentence. */
-function rulesText(r) {
-  return [r.notice && `تنبيه عند ${r.notice}%`, r.first && `إنذار أولي عند ${r.first}%`, `إنذار نهائي عند ${r.final}%`, `رسوب بالغياب فوق ${r.fail}% بلا عذر أو ${r.excused}% مع العذر`].filter(Boolean).join('، ');
-}
-
 async function exportSections({ td, account, sections, identity }) {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
@@ -502,7 +497,7 @@ async function exportDept({ view, identity }) {
   tableSheet(wb, used, {
     name: 'الشعب', title: 'الحضور حسب الشعبة والمادة', subtitle, identity,
     head: [['المرحلة', 14], ['الشعبة', 20], ['المادة', 24], ['الأستاذ', 28], ['الطلبة', 9], ['المقامة', 10], ['المقررة', 10], ['نسبة الحضور', 12, '0.0%'], ['آخر محاضرة', 16]],
-    rows: view.sections.map((s) => [s.stage, s.label, s.subject, s.teacher, s.count, s.sessions, s.planned || '', share(s.pct), s.lastAt ? fmtDate(s.lastAt) : '']),
+    rows: view.sections.map((s) => [s.stage, s.label, s.subject, s.teacher, s.count, s.sessions, s.rules.planned || '', share(s.pct), s.lastAt ? fmtDate(s.lastAt) : '']),
   });
   tableSheet(wb, used, {
     name: 'الطلبة', title: 'حضور الطلبة في كل المواد', subtitle, identity,
@@ -530,4 +525,4 @@ async function writeTemplate() {
   return toBlob(wb);
 }
 
-export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, exportCodes, exportDept, writeTemplate, rulesText, STATUS_TEXT, METHOD_TEXT };
+export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, exportCodes, exportDept, writeTemplate, STATUS_TEXT, METHOD_TEXT };

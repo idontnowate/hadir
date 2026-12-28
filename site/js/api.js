@@ -115,7 +115,7 @@ function identity() {
 
 function deptView() {
   const me = dept && dept.me;
-  const out = { role: me ? me.role : null, available: schema === null || schema >= 4, pulledAt: dept ? dept.pulledAt : 0, checkedAt: dept ? dept.checkedAt : 0, error: dept ? dept.error : null, lists: [] };
+  const out = { role: me ? me.role : null, identity: identity(), available: schema === null || schema >= 4, pulledAt: dept ? dept.pulledAt : 0, checkedAt: dept ? dept.checkedAt : 0, error: dept ? dept.error : null, lists: [] };
   if (!me) return out;
   const { info, lists, members, ...rest } = me;
   return { ...out, ...rest, info: info || {}, members: members || [], waiting: (members || []).filter((m) => m.role === 'pending').length,
@@ -743,6 +743,7 @@ const METHODS = {
 
   // ---- settings
   'settings:update': (p) => td.updateSettings(p.patch || {}),
+  'identity:get': () => identity(),
 
   // ---- sections
   'sections:list': () => td.listSections().map(sectionWithSummary),

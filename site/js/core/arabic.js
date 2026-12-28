@@ -56,4 +56,9 @@ function phoneKey(phone) {
   return d.length >= 7 ? d.slice(-10) : '';
 }
 
-export { normalizeName, examKey, phoneKey, compact, toLatinDigits };
+/** What a search box compares: a name without its hamzas and vowel marks, a number without its spaces. */
+function searchKey(v) {
+  return normalizeName(v).replace(/(\d) (?=\d)/g, '$1');
+}
+
+export { normalizeName, examKey, phoneKey, compact, toLatinDigits, searchKey };

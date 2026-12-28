@@ -12,7 +12,7 @@ import { normalizeName, examKey, phoneKey, compact } from './arabic.js';
 import { hmacSha256 } from './sha256.js';
 import './absence.js';
 
-export const { DEFAULT_RULES, PRESETS: RULE_PRESETS, LEVELS, sanitizeRules, savedRules, percentsOf, rulesFor, judge } = globalThis.HadirAbsence;
+export const { DEFAULT_RULES, PRESETS: RULE_PRESETS, LEVELS, sanitizeRules, savedRules, percentsOf, rulesFor, rulesText, judge, thresholds } = globalThis.HadirAbsence;
 
 /**
  * What to do with a scan the phone saved offline and sent later:
