@@ -31,7 +31,7 @@ export const ReportsView = {
     sectionId() { return this.doc.all && !this.id ? '' : (S.sections.find((s) => s.id === this.id) || S.sections[0] || {}).id; },
     leveled() { return /absences|letters/.test(this.doc.id); },
     /** The document on the paper; it stays until the data of the next one is here. */
-    shown() { return (this.data && this.groups.flatMap((g) => g.list).find((x) => x.id === this.data.kind)) || this.doc; },
+    shown() { return this.data ? [...MINE, ...DEPT].find((x) => x.id === this.data.kind) : this.doc; },
     body() { return DOCS[this.shown.id.replace(/^dept-/, '')]; },
     ready() { return !!this.data && this.shown === this.doc && !this.empty; },
     /** The paper is as wide as the room for it. */
@@ -48,7 +48,7 @@ export const ReportsView = {
   },
   beforeUnmount() { this.ro.disconnect(); },
   watch: {
-    kind() { this.load(); }, id() { this.load(); }, least() { this.load(); }, stage() { this.load(); },
+    'doc.id'() { this.load(); }, id() { this.load(); }, least() { this.load(); }, stage() { this.load(); },
     'S.recordTick'() { this.reload(); }, 'S.identity'() { this.load(); },
   },
   methods: {
