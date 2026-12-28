@@ -181,6 +181,7 @@ export function startHere({ fresh = false } = {}) {
 
 /** Signed out: the next one to sign in does not land on this one's page. */
 export function leave() {
+  unprint();
   S.account = null;
   S.live = null;
   S.liveOpen = false;
@@ -189,8 +190,10 @@ export function leave() {
   if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 }
 
+let unprint = () => {};
 /** Print a document of ui/print.js; the printer sees nothing else of the page. */
 export async function print(kind, data, { landscape = false } = {}) {
+  unprint();
   S.print = { kind, data, landscape };
   await nextTick();
   await Promise.all([...document.querySelectorAll('#print img')].map((i) => (i.complete ? null : new Promise((r) => { i.onload = i.onerror = r; }))));
@@ -200,14 +203,20 @@ export async function print(kind, data, { landscape = false } = {}) {
   document.body.classList.add('printing');
   const title = document.title;
   if (data.fileName) document.title = data.fileName; // the name of the PDF file
+  window.print();
+  // Phones say "afterprint" before their print window has read the page, and read it again when the paper is changed there.
+  // So the document (names, codes) leaves the page when the page is used again.
+  const events = ['pointerdown', 'keydown'];
   const over = () => {
+    events.forEach((e) => window.removeEventListener(e, over, true));
+    unprint = () => {};
     document.body.classList.remove('printing');
     size.remove();
     document.title = title;
-    window.removeEventListener('afterprint', over);
+    S.print = null;
   };
-  window.addEventListener('afterprint', over);
-  window.print();
+  unprint = over;
+  events.forEach((e) => window.addEventListener(e, over, true));
 }
 
 export function applyState(s) {

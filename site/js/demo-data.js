@@ -148,7 +148,7 @@ export function reportOf(demo, studentNo) {
     const of = (kind) => t.docs.filter((d) => d.key.startsWith(kind)).map((d) => d.data);
     for (const st of of('stu:').filter((x) => x.studentNo === studentNo)) {
       const sec = of('sec:').find((x) => x.id === st.sectionId);
-      const last = of('ses:').filter((s) => s.sectionId === sec.id).sort((a, b) => b.startedAt - a.startedAt).map((s) => ({ at: s.startedAt, status: (s.records[st.id] || {}).status || 'absent' }));
+      const last = of('ses:').filter((s) => s.sectionId === sec.id).sort((a, b) => b.startedAt - a.startedAt).map((s) => ({ at: s.startedAt, sid: s.id, status: (s.records[st.id] || {}).status || 'absent' }));
       const n = Object.fromEntries(['present', 'late', 'excused', 'pending', 'absent'].map((k) => [k, last.filter((x) => x.status === k).length]));
       items.push({ ...n, held: last.length, last, id: st.id, subject: t.subject, teacher: t.displayName, section: sec.name, shift: sec.shift, stage: sec.stage, settings: { absence: { planned: 30 } }, dept: demo.info.rules });
     }

@@ -595,6 +595,7 @@
   // ------------------------------------------------------------------ my absence (from the registers of the teachers)
 
   var REPORT_AGE = 6 * 3600000;
+  var REPORT_SOON = 15 * 60000;
   var LEVEL_ICON = { none: 'clock', ok: 'check', notice: 'bell', first: 'alert', final: 'alert', fail: 'circleX' };
   var MARK = { present: ['ok', 'حاضر'], late: ['late', 'متأخر'], excused: ['queued', 'مجاز'], pending: ['pending', 'بانتظار الأستاذ'], absent: ['bad', 'غائب'] };
   var report = null; // {exam, at, items}: the last answer, kept for a phone without a connection
@@ -625,6 +626,15 @@
     });
   }
 
+  /** When this phone last registered in a lecture of `x` (any subject without it) that is not in its numbers yet: it is added after the teacher ends it. */
+  function uncounted(r, x) {
+    return items.reduce(function (last, i) {
+      if (!isMine(i) || i.status !== 'done' || !isRecent(i.scannedAt, 3 * 86400000) || (x && i.acct !== x.acct)) return last;
+      var there = r.items.some(function (y) { return y.acct === i.acct && (y.last || []).some(function (l) { return l.sid === i.sid; }); });
+      return there ? last : Math.max(last, i.scannedAt);
+    }, 0);
+  }
+
   function percent(v) { return '\u200e' + v + '%'; } // the mark keeps the sign after the number inside an Arabic sentence
   function lectures(n) { return count(n, ['محاضرة واحدة', 'محاضرتين', 'محاضرات', 'محاضرة']); }
   function absences(n) { return count(n, ['غياب واحد', 'غيابان', 'غيابات', 'غياباً']); }
@@ -635,9 +645,10 @@
   }
 
   function absenceText(d) {
-    if (d.level === 'none') return 'لم تُسجَّل أي محاضرة بعد.';
+    var soon = uncounted(myReport(), d.x) ? 'يُحسب تسجيلك الأخير بعد أن ينهي الأستاذ أخذ الحضور.' : '';
+    if (d.level === 'none') return soon || 'لم تُسجَّل أي محاضرة بعد.';
     var had = [d.missed ? '<b>' + absences(d.missed) + '</b> بلا عذر' : '', d.x.excused ? '<b>' + absences(d.x.excused) + '</b> بعذر' : ''].filter(Boolean).join(' و');
-    var text = had ? had + ' من ' + lectures(d.base) + '. ' : 'لم تغب في ' + lectures(d.x.held) + '. ';
+    var text = (had ? had + ' من ' + lectures(d.base) + '. ' : 'لم تغب في ' + lectures(d.x.held) + '. ') + (soon && soon + ' ');
     if (d.level === 'fail') return text + 'تجاوزت الحد المسموح به، راجع القسم.';
     if (!d.left) return text + 'أي غياب آخر يعني الرسوب بالغياب.';
     return text + 'يبقى لك ' + absences(d.left) + ' قبل الحد.';
@@ -715,18 +726,19 @@
   }
 
   /**
-   * Old numbers are asked for again without a press. A whole class opens the page in the same minute, for the scan: so each
-   * phone waits a different while, and the numbers of the lecture it scanned are there only after the teacher ended it.
+   * Old numbers are asked for again without a press: sooner when a lecture this phone registered in is not in them yet. A whole
+   * class opens the page in the same minute, for the scan, so then each phone waits a different while.
    */
   function planReport() {
     if (reportTimer || reportOff || !isOpen()) return;
     var r = myReport();
-    var news = !!r && items.some(function (i) { return isMine(i) && i.status === 'done' && i.scannedAt > r.at; });
-    if (r && isRecent(r.at, news ? REPORT_AGE / 4 : REPORT_AGE)) return;
+    var missing = r ? uncounted(r) : 0;
+    if (r && isRecent(r.at, missing ? REPORT_SOON : REPORT_AGE)) return;
+    var calm = !r || (missing && !isRecent(missing, REPORT_SOON));
     reportTimer = setTimeout(function () {
       reportTimer = null;
       if (document.visibilityState === 'visible' && navigator.onLine !== false && !busy) loadReport(false);
-    }, r ? 5000 + Math.random() * 55000 : 700 + Math.random() * 4000);
+    }, calm ? 700 + Math.random() * 4000 : 5000 + Math.random() * 55000);
   }
 
   function details(it, res) {

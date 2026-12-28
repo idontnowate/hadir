@@ -832,10 +832,10 @@ begin
           'present', count(*) filter (where x.status = 'present'), 'late', count(*) filter (where x.status = 'late'),
           'excused', count(*) filter (where x.status = 'excused'), 'pending', count(*) filter (where x.status = 'pending'),
           'absent', count(*) filter (where x.status = 'absent'),
-          'last', coalesce(jsonb_agg(jsonb_build_object('at', x.at, 'status', x.status) order by x.at desc) filter (where x.n <= 40), '[]'::jsonb))
+          'last', coalesce(jsonb_agg(jsonb_build_object('at', x.at, 'status', x.status, 'sid', x.sid) order by x.at desc) filter (where x.n <= 40), '[]'::jsonb))
         into v_sum
       from (
-        select (d.data ->> 'startedAt')::numeric as at, coalesce(d.data #>> array['records', st ->> 'id', 'status'], 'absent') as status,
+        select (d.data ->> 'startedAt')::numeric as at, d.data ->> 'id' as sid, coalesce(d.data #>> array['records', st ->> 'id', 'status'], 'absent') as status,
                row_number() over (order by (d.data ->> 'startedAt')::numeric desc) as n
         from hadir_docs d
         where d.account_id = a.id and d.key like 'ses:%' and not d.deleted and d.data ->> 'sectionId' = st ->> 'sectionId' and d.data ->> 'status' = 'closed'
@@ -843,7 +843,7 @@ begin
           and coalesce((st ->> 'createdAt')::numeric, 0) <= coalesce((d.data ->> 'endedAt')::numeric, (d.data ->> 'startedAt')::numeric)
       ) x;
       v_items := v_items || jsonb_build_array(v_sum || jsonb_build_object(
-        'id', st ->> 'id', 'subject', a.subject, 'teacher', a.display_name, 'section', sec ->> 'name', 'shift', sec ->> 'shift', 'stage', sec ->> 'stage',
+        'id', st ->> 'id', 'acct', a.code, 'subject', a.subject, 'teacher', a.display_name, 'section', sec ->> 'name', 'shift', sec ->> 'shift', 'stage', sec ->> 'stage',
         'settings', v_rules, 'dept', v_dept, 'planned', sec -> 'planned'));
     end loop;
   end loop;

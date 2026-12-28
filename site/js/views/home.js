@@ -119,7 +119,7 @@ export const HomeView = {
             <div class="sec-facts"><span v-if="sec.stage">{{ sec.stage }}</span><span>{{ F.students(sec.summary.students) }}</span><span>{{ F.lectures(sec.summary.sessions) }}</span></div>
             <div class="sec-foot" v-if="sec.summary.sessions"><meter-bar class="wide" :value="sec.summary.avgAttendance"/><span class="muted small">آخرها {{ F.rel(sec.summary.lastSessionAt) }}</span></div>
           </div>
-          <button class="btn primary above" @click="take(sec)" :aria-label="'أخذ الحضور لشعبة ' + sec.label"><ic name="qr"/> أخذ الحضور</button>
+          <button class="btn primary above" @click="take(sec)" :aria-label="(sec.summary.live ? 'العودة لأخذ الحضور لشعبة ' : 'أخذ الحضور لشعبة ') + sec.label"><ic name="qr"/> {{ sec.summary.live ? 'العودة' : 'أخذ الحضور' }}</button>
         </article>
       </section>
       <section class="card" v-if="!shifts.length" style="grid-column:1/-1">

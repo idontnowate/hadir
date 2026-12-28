@@ -393,6 +393,7 @@ test('a student sees the attendance every teacher recorded', async () => {
   assert.deepEqual([a.settings.absence, a.dept ?? null], [{ planned: 30, notice: 5 }, null]);
   assert.deepEqual(a.last.map((l) => l.status), ['pending', 'excused', 'absent', 'late', 'present'], 'the last one first');
   assert.equal(a.last[0].at, t0 + 5 * DAY);
+  assert.deepEqual([typeof a.last[0].sid, r.items.every((i) => /^[A-Za-z0-9]{8}$/.test(i.acct))], ['string', true], 'the phone finds the lectures it registered in');
   const b = r.items.find((i) => i.subject === 'فيزياء');
   assert.deepEqual([b.held, b.absent, b.settings], [1, 1, {}], 'the lecture before the student was added does not count');
   assert.ok(!/secret|1\.2\.3\.4|"dev"/.test(JSON.stringify(r)));

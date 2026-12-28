@@ -696,11 +696,11 @@ class Api:
                     continue
                 sec = json.loads(row['data'])
                 # a student added after a lecture is not counted absent for it
-                marks = [{'at': ses['startedAt'], 'status': ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'}
+                marks = [{'at': ses['startedAt'], 'sid': ses.get('id'), 'status': ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'}
                          for ses in by_section.get(st.get('sectionId'), []) if (st.get('createdAt') or 0) <= (ses.get('endedAt') or ses['startedAt'])]
                 marks.sort(key=lambda x: -x['at'])
                 item = {k: sum(1 for x in marks if x['status'] == k) for k in ('present', 'late', 'excused', 'pending', 'absent')}
-                item.update(held=len(marks), last=marks[:40], id=st.get('id'), subject=a['subject'], teacher=a['display_name'], section=sec.get('name'),
+                item.update(held=len(marks), last=marks[:40], id=st.get('id'), acct=a['code'], subject=a['subject'], teacher=a['display_name'], section=sec.get('name'),
                             shift=sec.get('shift'), stage=sec.get('stage'), settings=self.rules(acc), dept=dept, planned=sec.get('planned'))
                 items.append(item)
         return dict(state, items=items, now=now_ms())

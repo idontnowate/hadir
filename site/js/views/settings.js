@@ -337,7 +337,7 @@ export const SettingsView = {
         </section>
         <section class="card card-pad">
           <h2 style="font-size:16px">حذف الحساب</h2>
-          <p class="muted small">يُحذف الحساب وكل شعبه وسجلات حضوره نهائياً. نزّل نسخة احتياطية أولاً إن كنت قد تحتاجها.</p>
+          <p class="muted small">{{ S.server && S.server.mode === 'local' && S.server.cloudLinked ? 'يُحذف الحساب وبياناته من هذا الحاسوب. يبقى حسابك على الموقع كما هو، وتحذفه من صفحة الموقع نفسها.' : 'يُحذف الحساب وكل شعبه وسجلات حضوره نهائياً. نزّل نسخة احتياطية أولاً إن كنت قد تحتاجها.' }}</p>
           <button class="btn danger-ghost sm mt-12" @click="askSecret('delete')"><ic name="trash"/> حذف الحساب</button>
         </section>
       </div>
@@ -444,7 +444,7 @@ export const SettingsView = {
 
     <modal v-if="secretFor" :title="secretFor === 'delete' ? 'حذف الحساب نهائياً' : 'مفتاح استرداد جديد'" icon="lock" @close="secretFor = null">
       <form id="secret-form" class="col" @submit.prevent="confirmSecret">
-        <p v-if="secretFor === 'delete'" class="err">سيُحذف الحساب وكل الشعب والطلاب والمحاضرات نهائياً. لا يمكن التراجع، لذا نزّل نسخة احتياطية أولاً.</p>
+        <p v-if="secretFor === 'delete'" class="err">سيُحذف الحساب وكل الشعب والطلاب والمحاضرات {{ S.server && S.server.mode === 'local' && S.server.cloudLinked ? 'من هذا الحاسوب' : 'نهائياً' }}. لا يمكن التراجع، لذا نزّل نسخة احتياطية أولاً.</p>
         <field label="كلمة المرور للتأكيد"><input class="input" type="password" v-model="secret" autocomplete="current-password" autofocus></field>
       </form>
       <template #foot><button class="btn" :class="secretFor === 'delete' ? 'danger' : 'primary'" form="secret-form" :disabled="!secret">تأكيد</button><button class="btn" @click="secretFor = null">إلغاء</button></template>
