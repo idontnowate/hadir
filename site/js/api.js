@@ -167,7 +167,7 @@ function sectionReport(data, sec, who) {
     sessions: sessions.map((s) => ({ id: s.id, startedAt: s.startedAt, endedAt: s.endedAt, note: s.note || '', counts: data.sessionCounts(s) })),
     students: data.studentsOf(sec.id).map((st) => ({
       ...studentRow(st, stats),
-      marks: Object.fromEntries(sessions.map((s) => [s.id, st.createdAt > (s.endedAt || s.startedAt) ? null : data.getRecord(s.id, st.id)?.status || 'absent'])),
+      marks: Object.fromEntries(sessions.map((s) => [s.id, data.markOf(s, st)])),
     })),
   };
 }
@@ -177,7 +177,7 @@ function sessionView(ses) {
     session: publicSession(ses),
     section: sectionWithSummary(td.getSection(ses.sectionId)),
     counts: td.sessionCounts(ses),
-    students: td.studentsOf(ses.sectionId).map((st) => ({ ...studentRow(st), record: td.getRecord(ses.id, st.id) })),
+    students: td.studentsOf(ses.sectionId).map((st) => ({ ...studentRow(st), record: td.getRecord(ses.id, st.id), counted: td.markOf(ses, st) !== null })),
   };
 }
 
@@ -815,7 +815,7 @@ const METHODS = {
     const sessions = td.sessionsOf(st.sectionId).filter((s) => s.status === 'closed');
     return {
       student: studentRow(st, td.studentStats(st.sectionId)),
-      items: sessions.map((s) => ({ sessionId: s.id, startedAt: s.startedAt, counted: st.createdAt <= (s.endedAt || s.startedAt), record: td.getRecord(s.id, st.id) })),
+      items: sessions.map((s) => ({ sessionId: s.id, startedAt: s.startedAt, counted: td.markOf(s, st) !== null, record: td.getRecord(s.id, st.id) })),
     };
   },
 
@@ -901,6 +901,8 @@ const METHODS = {
   },
 
   // ---- sessions
+  /** A lecture taken on paper; the teacher marks the students of its list afterwards. */
+  'session:add': (p) => publicSession(td.addSession(p.sectionId, randomId(10), p, clock())),
   'session:get': (p) => {
     const ses = td.getSession(p.id);
     need(ses, 'NO_SESSION', 'المحاضرة غير موجودة');
@@ -917,7 +919,7 @@ const METHODS = {
     const ses = td.getSession(p.sessionId);
     need(ses, 'NO_SESSION', 'المحاضرة غير موجودة');
     for (const st of td.studentsOf(ses.sectionId)) {
-      if (p.onlyUnmarked && td.getRecord(ses.id, st.id)) continue;
+      if (p.onlyUnmarked && td.markOf(ses, st) !== 'absent') continue;
       td.markManual(ses.id, st.id, p.status, clock());
     }
     emit('live:record', { sessionId: ses.id, counts: td.sessionCounts(ses), manual: true });

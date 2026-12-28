@@ -61,8 +61,56 @@ export const Matrix = {
   </div>`,
 };
 
+const two = (n) => String(n).padStart(2, '0');
+const dayOf = (d) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+const HALF_HOUR = 30 * 60000;
+
+/** A lecture whose attendance was taken on paper: no electricity, or no phones. */
+const PaperModal = {
+  props: { section: Object, last: Number },
+  emits: ['close'],
+  data() {
+    const now = new Date();
+    // the usual time of the section, as its last lecture had it
+    const at = new Date(this.last ? Math.round(this.last / HALF_HOUR) * HALF_HOUR : Math.floor(now / HALF_HOUR) * HALF_HOUR);
+    return { today: dayOf(now), f: { day: dayOf(now), time: `${two(at.getHours())}:${two(at.getMinutes())}`, note: '', all: 'present' }, busy: false };
+  },
+  methods: {
+    async save() {
+      const [y, m, d] = this.f.day.split('-').map(Number);
+      const [h, min] = this.f.time.split(':').map(Number);
+      this.busy = true;
+      try {
+        const { id } = await call('session:add', { sectionId: this.section.id, at: new Date(y, m - 1, d, h, min).getTime(), note: this.f.note, status: this.f.all });
+        toast(this.f.all === 'present' ? 'أُضيفت المحاضرة. حدّد الغائبين الآن' : 'أُضيفت المحاضرة. حدّد الحاضرين الآن', 'ok');
+        refreshSections();
+        go('session', { id });
+      } finally { this.busy = false; }
+    },
+  },
+  template: `
+  <modal title="محاضرة من ورقة" icon="pen" @close="$emit('close')">
+    <form class="col" id="paper-form" @submit.prevent="save">
+      <p class="muted">لمحاضرة أخذت حضورها على ورقة لأن الكهرباء انقطعت أو لأن الهواتف غير متاحة. تُحسب مع بقية المحاضرات.</p>
+      <div class="grid-2">
+        <field label="تاريخ المحاضرة"><input class="input" type="date" v-model="f.day" :max="today" required></field>
+        <field label="وقت بدايتها"><input class="input" type="time" v-model="f.time" required></field>
+      </div>
+      <field label="الموضوع أو ملاحظة (اختياري)"><input class="input" v-model="f.note" maxlength="200" placeholder="مثال: الفصل الثالث"></field>
+      <div>
+        <b class="label" id="paper-all" style="display:block;margin-bottom:6px">في البداية</b>
+        <div class="pick" role="radiogroup" aria-labelledby="paper-all">
+          <label :class="{ on: f.all === 'present' }"><input type="radio" value="present" v-model="f.all"> الكل حاضر، ثم أحدّد الغائبين</label>
+          <label :class="{ on: f.all === 'absent' }"><input type="radio" value="absent" v-model="f.all"> الكل غائب، ثم أحدّد الحاضرين</label>
+        </div>
+      </div>
+    </form>
+    <template #foot><button class="btn primary" :disabled="busy" form="paper-form">إضافة المحاضرة</button><button class="btn" @click="$emit('close')">إلغاء</button></template>
+  </modal>`,
+};
+
 export const SectionView = {
-  components: { AddStudentsModal, StudentModal, HistoryModal, SectionModal, DiffModal, CodeModal, CodesModal, Matrix },
+  components: { AddStudentsModal, StudentModal, HistoryModal, SectionModal, DiffModal, CodeModal, CodesModal, PaperModal, Matrix },
   props: { id: String, tab: String },
   data() { return { d: null, q: '', sort: '', modal: null, editing: null, historyId: null, coding: null, showCodes: false }; },
   computed: {
@@ -181,13 +229,14 @@ export const SectionView = {
       </template>
 
       <template v-else-if="t === 'sessions'">
-        <empty v-if="!d.sessions.length" icon="calendar" title="لا توجد محاضرات بعد">تظهر هنا كل محاضرة تأخذ حضورها، ويمكنك تعديلها لاحقاً.<template #do><button class="btn primary" @click="take"><ic name="qr"/> أخذ الحضور الآن</button></template></empty>
+        <empty v-if="!d.sessions.length" icon="calendar" title="لا توجد محاضرات بعد">تظهر هنا كل محاضرة تأخذ حضورها، ويمكنك تعديلها لاحقاً.<template #do><button class="btn primary" @click="take"><ic name="qr"/> أخذ الحضور الآن</button><button class="btn" @click="modal = 'paper'"><ic name="pen"/> محاضرة من ورقة</button></template></empty>
         <div v-else>
+          <div class="toolbar"><p class="muted small">أخذت حضور محاضرة على ورقة؟ أدخلها هنا لتُحسب مع البقية.</p><button class="btn sm" @click="modal = 'paper'"><ic name="pen"/> محاضرة من ورقة</button></div>
           <div class="ses-item" v-for="s in d.sessions" :key="s.id">
             <div class="ses-date"><small>{{ F.weekday(s.startedAt) }}</small><b>{{ F.dayMonth(s.startedAt) }}</b></div>
             <div class="grow">
               <button class="stretch" @click="go('session', { id: s.id })"><b>{{ s.note || F.dateMid(s.startedAt) }}</b></button>
-              <div class="muted small">{{ F.time(s.startedAt) }}<template v-if="s.endedAt"> · {{ F.duration(s.endedAt - s.startedAt) }}</template></div>
+              <div class="muted small">{{ F.time(s.startedAt) }}<template v-if="s.enteredAt"> · من ورقة</template><template v-else-if="s.endedAt"> · {{ F.duration(s.endedAt - s.startedAt) }}</template></div>
             </div>
             <span v-if="s.status === 'open'" class="badge b-live"><span class="live-dot"></span> جارٍ الآن</span>
             <span v-if="s.counts.pending" class="badge b-pending">{{ s.counts.pending }} بانتظار موافقتك</span>
@@ -202,6 +251,7 @@ export const SectionView = {
     </section>
 
     <add-students-modal v-if="modal === 'add'" :section="d.section" @close="modal = null" @done="after"/>
+    <paper-modal v-if="modal === 'paper'" :section="d.section" :last="d.sessions.length ? d.sessions[0].startedAt : 0" @close="modal = null"/>
     <section-modal v-if="modal === 'section'" :section="d.section" @close="modal = null" @done="after"/>
     <diff-modal v-if="modal === 'diff'" :section="d.section" @close="modal = null" @done="after"/>
     <codes-modal v-if="modal === 'codes'" :sections="[d.section]" @done="after"/>
@@ -246,7 +296,8 @@ export const SessionView = {
         S.here = { title: F.dateMid(this.d.session.startedAt), up: { label: this.d.section.label, id: this.d.section.id } };
       } catch (e) { go('home', {}, { replace: true }); }
     },
-    statusOf(s) { return s.record ? s.record.status : 'absent'; },
+    /** '' for a student who joined the list after this lecture */
+    statusOf(s) { return s.record ? s.record.status : s.counted === false ? '' : 'absent'; },
     async mark(s, status) {
       if (this.statusOf(s) === status) return;
       const r = await call('session:mark', { sessionId: this.id, studentId: s.id, status });
@@ -292,7 +343,7 @@ export const SessionView = {
       <div class="grow">
         <h2><span class="t">{{ F.dateMid(d.session.startedAt) }}</span> <span class="badge" :class="'b-' + d.section.shift">{{ d.section.label }}</span> <span v-if="isLive" class="badge b-live"><span class="live-dot"></span> جارٍ الآن</span></h2>
         <div class="facts">
-          <span><b class="num">{{ F.time(d.session.startedAt) }}</b><template v-if="d.session.endedAt">، {{ F.duration(d.session.endedAt - d.session.startedAt) }}</template></span>
+          <span><b class="num">{{ F.time(d.session.startedAt) }}</b><template v-if="d.session.enteredAt">، أُدخلت من ورقة</template><template v-else-if="d.session.endedAt">، {{ F.duration(d.session.endedAt - d.session.startedAt) }}</template></span>
           <span>حاضر <b class="num text-ok">{{ d.counts.present + d.counts.late }}</b><template v-if="d.counts.late"> (منهم {{ d.counts.late }} متأخر)</template></span>
           <span>غائب <b class="num text-bad">{{ d.counts.absent }}</b></span>
           <span v-if="d.counts.excused">مجاز <b class="num">{{ d.counts.excused }}</b></span>
@@ -302,8 +353,8 @@ export const SessionView = {
         <button class="btn danger-ghost icon" title="حذف المحاضرة" aria-label="حذف المحاضرة" @click="remove"><ic name="trash"/></button>
         <button class="btn" @click="exportX"><ic name="sheet"/> Excel</button>
         <button class="btn" @click="printX"><ic name="printer"/> طباعة الكشف</button>
-        <button class="btn primary" v-if="!isLive" @click="resume"><ic name="qr"/> إكمال أخذ الحضور</button>
-        <button class="btn primary" v-else @click="S.liveOpen = true"><ic name="qr"/> شاشة أخذ الحضور</button>
+        <button class="btn primary" v-if="!isLive && !d.session.enteredAt" @click="resume"><ic name="qr"/> إكمال أخذ الحضور</button>
+        <button class="btn primary" v-if="isLive" @click="S.liveOpen = true"><ic name="qr"/> شاشة أخذ الحضور</button>
       </div>
     </section>
 
@@ -328,7 +379,7 @@ export const SessionView = {
       </div>
       <div class="table-wrap">
         <table class="table marks">
-          <thead><tr><th class="n" scope="col">ت</th><th scope="col">الاسم</th><th scope="col">الحالة</th><th class="hide-s" scope="col">وقت التسجيل</th><th class="hide-s" scope="col">الطريقة</th></tr></thead>
+          <thead><tr><th class="n" scope="col">ت</th><th scope="col">الاسم</th><th scope="col">الحالة</th><template v-if="!d.session.enteredAt"><th class="hide-s" scope="col">وقت التسجيل</th><th class="hide-s" scope="col">الطريقة</th></template></tr></thead>
           <tbody>
             <tr v-for="{ s, at } in list" :key="s.id">
               <td class="n num hide-s">{{ at }}</td>
@@ -338,9 +389,12 @@ export const SessionView = {
                   <button v-for="k in ['present', 'late', 'excused', 'absent']" :key="k" :class="[k, { on: statusOf(s) === k }]" :aria-pressed="statusOf(s) === k ? 'true' : 'false'" @click="mark(s, k)">{{ STATUS[k].label }}</button>
                 </div>
                 <span v-if="statusOf(s) === 'pending'" class="badge b-pending" style="margin-inline-start:8px">بانتظار موافقتك</span>
+                <span v-else-if="!statusOf(s)" class="badge b-grey" style="margin-inline-start:8px">قبل إضافته</span>
               </td>
-              <td class="num muted hide-s">{{ s.record && s.record.at ? F.timeSec(s.record.at) : '' }}</td>
-              <td class="muted small hide-s">{{ s.record ? METHOD[s.record.method] || '' : '' }}</td>
+              <template v-if="!d.session.enteredAt">
+                <td class="num muted hide-s">{{ s.record && s.record.at ? F.timeSec(s.record.at) : '' }}</td>
+                <td class="muted small hide-s">{{ s.record ? METHOD[s.record.method] || '' : '' }}</td>
+              </template>
             </tr>
             <tr v-if="!list.length"><td colspan="5" class="center muted">لا أحد في هذه القائمة</td></tr>
           </tbody>

@@ -879,8 +879,9 @@ begin
                row_number() over (order by (d.data ->> 'startedAt')::numeric desc) as n
         from hadir_docs d
         where d.account_id = a.id and d.key like 'ses:%' and not d.deleted and d.data ->> 'sectionId' = st ->> 'sectionId' and d.data ->> 'status' = 'closed'
-          -- a student added after a lecture is not counted absent for it
-          and coalesce((st ->> 'createdAt')::numeric, 0) <= coalesce((d.data ->> 'endedAt')::numeric, (d.data ->> 'startedAt')::numeric)
+          -- a student added after a lecture is not absent from it, unless the teacher marked something; one from paper counts for the list it was entered with
+          and (coalesce((st ->> 'createdAt')::numeric, 0) <= coalesce((d.data ->> 'enteredAt')::numeric, (d.data ->> 'endedAt')::numeric, (d.data ->> 'startedAt')::numeric)
+            or coalesce(d.data #>> array['records', st ->> 'id', 'status'], 'absent') <> 'absent')
       ) x;
       v_items := v_items || jsonb_build_array(v_sum || jsonb_build_object(
         'id', st ->> 'id', 'acct', a.code, 'subject', a.subject, 'teacher', a.display_name, 'section', sec ->> 'name', 'shift', sec ->> 'shift', 'stage', sec ->> 'stage',

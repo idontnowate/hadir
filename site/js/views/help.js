@@ -1,5 +1,5 @@
 /* المساعدة. */
-import { S, toast, call, refreshServer, syncSummary } from '../ui/store.js';
+import { S, toast, call, print, refreshServer, syncSummary } from '../ui/store.js';
 import { rulesFor, rulesText } from '../core/model.js';
 
 export const HelpView = {
@@ -28,11 +28,23 @@ export const HelpView = {
     if (sv && sv.studentUrl) this.linkQr = await call('qr:make', { text: sv.studentUrl }, { silent: true }).catch(() => null);
   },
   methods: {
+    /** A sheet for the hall or for the teacher, with the address of this server on it. */
+    sheet(kind) {
+      const sv = S.server || {};
+      print(kind, { identity: S.identity, local: this.local, qr: this.linkQr, url: sv.studentUrl || '', site: sv.siteUrl || location.origin,
+        fileName: kind === 'student' ? 'حاضر - ورقة الطلبة' : 'حاضر - ورقة الأستاذ' });
+    },
     copy(text) { navigator.clipboard.writeText(text).then(() => toast('تم نسخ الرابط', 'ok', 1800)).catch(() => {}); },
   },
   template: `
   <div>
     <ol class="card steps"><li v-for="s in steps" :key="s[0]"><b>{{ s[0] }}</b><p>{{ s[1] }}</p></li></ol>
+
+    <section class="card sheets mt-16" aria-labelledby="sheets-title">
+      <div class="grow"><h2 id="sheets-title">أوراق جاهزة للطباعة</h2><p class="muted small">ورقة الطلبة تُعلَّق في القاعة أو تُوزَّع مع قصاصات الرموز، وفيها رمز صفحتهم. وورقة الأستاذ فيها الخطوات كلها.</p></div>
+      <button class="btn" @click="sheet('student')" :disabled="!linkQr"><ic name="printer"/> ورقة الطلبة</button>
+      <button class="btn" @click="sheet('teacher')"><ic name="printer"/> ورقة الأستاذ</button>
+    </section>
 
     <div class="panels wide-start mt-16">
       <section class="card">
@@ -85,7 +97,9 @@ export const HelpView = {
         <details><summary>طلاب الآيفون يُطلب منهم الدخول مرة أخرى</summary>
           <p>في الآيفون تختلف أيقونة الشاشة الرئيسية عن متصفح Safari، وقد يمسح Safari بيانات الموقع إذا لم يُفتح مدة أسبوع. لذلك يضيف طلاب الآيفون صفحة الطالب إلى الشاشة الرئيسية أولاً، ثم يدخلون برمزهم من الأيقونة ويمسحون منها دائماً. وفي كل الهواتف: التصفح الخاص ومسح بيانات المتصفح يجعلان الهاتف يبدو جديداً، فيُطلب الدخول مرة أخرى.</p></details>
         <details><summary>طالب ليس لديه هاتف</summary>
-          <p>في شاشة أخذ الحضور اضغط على اسمه في القائمة لتسجيله حاضراً. ويمكنك تعديل أي حالة لاحقاً من صفحة المحاضرة. وللمحاضرة بلا كهرباء اطبع «ورقة التوقيع اليدوية» من صفحة التقارير.</p></details>
+          <p>في شاشة أخذ الحضور اضغط على اسمه في القائمة لتسجيله حاضراً. ويمكنك تعديل أي حالة لاحقاً من صفحة المحاضرة.</p></details>
+        <details><summary>انقطعت الكهرباء ولم آخذ الحضور بالرمز</summary>
+          <p>احتفظ بنسخة مطبوعة من «ورقة توقيع يدوية» لكل شعبة (من صفحة التقارير) ليوقّع عليها الطلاب. ثم افتح الشعبة ← المحاضرات ← «محاضرة من ورقة»: اكتب التاريخ والوقت وحدّد الغائبين، فتُحسب مع بقية المحاضرات وتظهر للطالب.</p></details>
         <details><summary>ماذا يرى القسم من بياناتي؟</summary>
           <p>إذا انضممت إلى قسم ترى إدارته قوائم شعبك ومحاضراتها ونسب الحضور والإنذارات. لا ترى الرموز الشخصية لطلابك ولا ملاحظاتك عليهم، ولا تستطيع تعديل حضورك. ويمكنك مغادرة القسم متى شئت من صفحة «القسم».</p></details>
         <details><summary>بدء فصل أو سنة جديدة</summary>

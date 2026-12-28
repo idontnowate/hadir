@@ -3,6 +3,7 @@
  * الترويسة من «الهوية الرسمية» في الإعدادات أو من هوية القسم؛ ما لم يُكتب منها لا يظهر.
  */
 import { F, LEVEL, STATUS } from './store.js';
+import { StudentGuide, TeacherGuide } from './guides.js';
 
 const MARK = { present: '✓', late: 'ت', excused: 'م', absent: 'غ', pending: '؟' };
 export const ACTION = { notice: 'تنبيه', first: 'إنذار أولي', final: 'إنذار نهائي', fail: 'راسب بالغياب' };
@@ -162,17 +163,19 @@ const Lecture = {
   computed: {
     facts() {
       const { d } = this;
-      return [['المادة', d.subject], ['الأستاذ', d.teacher], ['المرحلة', d.section.stage || d.identity.stage], ['الشعبة', d.section.label], ['التاريخ', F.date(d.session.startedAt)], ['الوقت', `${F.time(d.session.startedAt)}${d.session.endedAt ? ` إلى ${F.time(d.session.endedAt)}` : ''}`],
+      return [['المادة', d.subject], ['الأستاذ', d.teacher], ['المرحلة', d.section.stage || d.identity.stage], ['الشعبة', d.section.label], ['التاريخ', F.date(d.session.startedAt)], ['الوقت', `${F.time(d.session.startedAt)}${d.session.endedAt && !d.session.enteredAt ? ` إلى ${F.time(d.session.endedAt)}` : ''}`],
         ['الحاضرون', `${d.counts.present + d.counts.late} من ${d.counts.total}`], ['الغائبون', d.counts.absent + d.counts.pending], ['المجازون', d.counts.excused || '']];
     },
     signs() { return people(this.d); },
+    paper() { return !!this.d.session.enteredAt; },
   },
+  methods: { of(st) { return st.record ? st.record.status : st.counted === false ? '' : 'absent'; } },
   template: `
     <article class="doc portrait">
       <doc-head :inst="d.identity" title="كشف حضور محاضرة" :sub="d.session.note"/>
       <facts :of="facts"/>
-      <table class="list"><thead><tr><th class="n">ت</th><th class="name">اسم الطالب</th><th>الرقم الامتحاني</th><th>الحالة</th><th>وقت التسجيل</th></tr></thead>
-        <tbody><tr v-for="(st, i) in d.students" :key="st.id"><td class="n">{{ i + 1 }}</td><td class="name">{{ st.name }}</td><td class="ltr">{{ st.studentNo }}</td><td :class="'m-' + (st.record ? st.record.status : 'absent')">{{ STATUS[st.record ? st.record.status : 'absent'].label }}</td><td class="ltr">{{ st.record && st.record.at && st.record.status !== 'absent' ? F.time(st.record.at) : '' }}</td></tr></tbody></table>
+      <table class="list"><thead><tr><th class="n">ت</th><th class="name">اسم الطالب</th><th>الرقم الامتحاني</th><th>الحالة</th><th v-if="!paper">وقت التسجيل</th></tr></thead>
+        <tbody><tr v-for="(st, i) in d.students" :key="st.id"><td class="n">{{ i + 1 }}</td><td class="name">{{ st.name }}</td><td class="ltr">{{ st.studentNo }}</td><td :class="'m-' + (of(st) || 'na')">{{ of(st) ? STATUS[of(st)].label : '' }}</td><td class="ltr" v-if="!paper">{{ st.record && st.record.at && st.record.status !== 'absent' ? F.time(st.record.at) : '' }}</td></tr></tbody></table>
       <signs :of="signs"/>
     </article>`,
 };
@@ -222,7 +225,7 @@ const Slips = {
     </section></div>`,
 };
 
-export const DOCS = { register: Register, absences: Absences, letters: Letters, sign: SignSheet, lecture: Lecture, dept: DeptReport, slips: Slips };
+export const DOCS = { register: Register, absences: Absences, letters: Letters, sign: SignSheet, lecture: Lecture, dept: DeptReport, slips: Slips, student: StudentGuide, teacher: TeacherGuide };
 
 /** The rows of a list of absences, from the students of a section. */
 export function absenceRows(d) {

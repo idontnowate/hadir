@@ -390,6 +390,44 @@ test('paused lecture, late marking and manual edits', () => {
   assert.equal(stats[t.student('أحمد علي حسين').id].late, 1);
 });
 
+test('a lecture that was taken on paper is entered afterwards', () => {
+  const DAY = 86400000;
+  let now = Date.UTC(2026, 9, 4, 8);
+  const td = new TeacherData({ clock: () => now });
+  const sec = td.addSection('morning', 'أ');
+  td.addStudents(sec.id, [{ name: 'أحمد علي', studentNo: '1' }, { name: 'زينب كريم', studentNo: '2' }]);
+  const [ahmad, zainab] = td.studentsOf(sec.id);
+  // held before the list was in the system: it counts for everybody in the list of today
+  const at = now - 3 * DAY;
+  const ses = td.addSession(sec.id, 'PAPER00001', { at, note: ' الفصل  الأول ', status: 'present' }, now);
+  assert.deepEqual([ses.startedAt, ses.status, ses.note, td.liveSession()], [at, 'closed', 'الفصل الأول', null]);
+  assert.deepEqual(td.sessionCounts(ses), { total: 2, present: 2, late: 0, excused: 0, pending: 0, absent: 0 });
+  td.markManual(ses.id, zainab.id, 'absent', now);
+  let c = td.studentStats(sec.id);
+  assert.deepEqual([c[ahmad.id].present, c[ahmad.id].total, c[zainab.id].absent, c[zainab.id].total], [1, 1, 1, 1]);
+  // everybody absent to begin with
+  const two = td.addSession(sec.id, 'PAPER00002', { at: now - DAY }, now);
+  assert.equal(td.sessionCounts(two).absent, 2);
+  assert.throws(() => td.addSession(sec.id, 'PAPER00003', { at: now - DAY + 10 * 60_000 }, now), /مسجّلة في هذا الوقت/, 'the same lecture twice');
+  assert.throws(() => td.addSession(sec.id, 'PAPER00003', { at: now + 60_000 }, now), /لم يأتِ بعد/);
+  for (const bad of [NaN, undefined, 'x', now - 500 * DAY]) assert.throws(() => td.addSession(sec.id, 'PAPER00003', { at: bad }, now), /تاريخ المحاضرة/);
+  assert.throws(() => td.reopenSession(ses.id), /من ورقة/);
+  // a student who joins the list later is not absent from it, until the teacher marks something by hand
+  now += DAY;
+  td.addStudents(sec.id, [{ name: 'حسن جاسم', studentNo: '3' }]);
+  const hasan = td.studentsOf(sec.id)[2];
+  assert.deepEqual([td.markOf(ses, hasan), td.studentStats(sec.id)[hasan.id].total, td.sessionCounts(ses).total], [null, 0, 2]);
+  td.markManual(ses.id, hasan.id, 'excused', now);
+  assert.deepEqual([td.markOf(ses, hasan), td.studentStats(sec.id)[hasan.id].total, td.sessionCounts(ses).total], ['excused', 1, 3]);
+  // the same on another device and after a backup
+  const other = new TeacherData({ clock: () => now });
+  for (const k of td.allKeys()) other.applyDoc(k, JSON.parse(JSON.stringify(td.docData(k))));
+  const copy = new TeacherData({ clock: () => now });
+  copy.replaceAll(JSON.parse(JSON.stringify(td.exportData())));
+  c = td.studentStats(sec.id);
+  assert.deepEqual([other.studentStats(sec.id), copy.studentStats(sec.id)], [c, c]);
+});
+
 // ------------------------------------------------------------------ sync merge
 test('two devices editing offline converge to the same data', () => {
   let now = 50_000_000;

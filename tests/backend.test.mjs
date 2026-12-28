@@ -471,6 +471,11 @@ test('a student sees the attendance every teacher recorded', async () => {
   const b = r.items.find((i) => i.subject === 'فيزياء');
   assert.deepEqual([b.held, b.absent, b.settings], [1, 1, {}], 'the lecture before the student was added does not count');
   assert.ok(!/secret|1\.2\.3\.4|"dev"/.test(JSON.stringify(r)));
+  // a lecture from paper counts for the list it was entered with; a mark by hand counts whenever the student joined
+  await y.push([ses('ses3', 'sec1', 2, {}, { enteredAt: t0 + 6 * DAY }), ses('ses4', 'sec1', 3, {}, { enteredAt: t0 + 4 * DAY }), ses('ses5', 'sec1', 4, { ahmad: here('present') })]);
+  const c = (await report()).items.find((i) => i.subject === 'فيزياء');
+  assert.deepEqual([c.held, c.absent, c.present, c.last.map((l) => l.sid)], [3, 2, 1, ['ses2', 'ses5', 'ses3']]);
+  await y.push(['ses3', 'ses4', 'ses5'].map((id) => ({ ...ses(id, 'sec1', 2, {}), deleted: true })));
   // a document of one teacher that another program wrote badly does not hide the other subjects
   await y.push([{ key: 'ses:ses1', data: { id: 'ses1', sectionId: 'sec1', status: 'closed', startedAt: 'yesterday', records: [] } }]);
   assert.deepEqual((await report()).items.map((i) => i.subject), ['رياضيات']);

@@ -749,9 +749,12 @@ class Api:
             if not row:
                 continue
             sec = json.loads(row['data'])
-            # a student added after a lecture is not counted absent for it
-            marks = [{'at': ses['startedAt'], 'sid': ses.get('id'), 'status': ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'}
-                     for ses in by_section.get(st.get('sectionId'), []) if (st.get('createdAt') or 0) <= (ses.get('endedAt') or ses['startedAt'])]
+            marks = []
+            for ses in by_section.get(st.get('sectionId'), []):
+                status = ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'
+                # a student added after a lecture is not absent from it, unless the teacher marked something; one from paper counts for the list it was entered with
+                if status != 'absent' or (st.get('createdAt') or 0) <= (ses.get('enteredAt') or ses.get('endedAt') or ses['startedAt']):
+                    marks.append({'at': ses['startedAt'], 'sid': ses.get('id'), 'status': status})
             marks.sort(key=lambda x: -x['at'])
             item = {k: sum(1 for x in marks if x['status'] == k) for k in ('present', 'late', 'excused', 'pending', 'absent')}
             item.update(held=len(marks), last=marks[:40], id=st.get('id'), acct=a['code'], subject=a['subject'], teacher=a['display_name'], section=sec.get('name'),

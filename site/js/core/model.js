@@ -57,6 +57,8 @@ export const PRESENT = new Set(['present', 'late']);
 export const STATUSES = new Set(['present', 'late', 'excused', 'absent', 'pending']);
 const SHIFTS = new Set(['morning', 'evening']);
 const STALE_RECORD = 5 * 60_000;
+const SAME_LECTURE = 30 * 60_000;
+const OLDEST_LECTURE = 400 * 86_400_000;
 
 export function sanitizeSettings(patch, base) {
   const s = { ...base };
@@ -599,6 +601,32 @@ export class TeacherData {
     return ses;
   }
 
+  /** A lecture whose attendance was taken on paper: `at` is when it was held, and everybody is `status` to begin with. */
+  addSession(sectionId, sessionId, { at, note, status }, now) {
+    this._section(sectionId);
+    const startedAt = Math.round(Number(at));
+    if (!(startedAt > now - OLDEST_LECTURE)) throw new AppError('BAD_INPUT', 'اكتب تاريخ المحاضرة ووقتها');
+    if (startedAt > now) throw new AppError('BAD_INPUT', 'هذا الوقت لم يأتِ بعد، تأكد من التاريخ والوقت');
+    if (this.sessionsOf(sectionId).some((s) => Math.abs(s.startedAt - startedAt) < SAME_LECTURE)) throw new AppError('BAD_INPUT', 'لهذه الشعبة محاضرة مسجّلة في هذا الوقت، افتحها من القائمة وعدّلها');
+    const ses = {
+      id: sessionId,
+      sectionId,
+      startedAt,
+      endedAt: startedAt,
+      enteredAt: now,
+      status: 'closed',
+      paused: false,
+      rotateMs: this.settings.rotateSeconds * 1000,
+      secret: randomHex(32),
+      note: cleanText(note, 200),
+    };
+    this.d.sessions.push(ses);
+    this.d.records[ses.id] = {};
+    this._touchSes(ses);
+    if (status === 'present') for (const st of this.studentsOf(sectionId)) this.markManual(ses.id, st.id, status, now);
+    return ses;
+  }
+
   endSession(id, now) {
     const ses = this._session(id);
     if (ses.status === 'open') {
@@ -612,6 +640,7 @@ export class TeacherData {
 
   reopenSession(id) {
     const ses = this._session(id);
+    if (ses.enteredAt) throw new AppError('BAD_INPUT', 'هذه المحاضرة أُدخلت من ورقة، عدّل حالات الطلاب من قائمتها');
     const live = this.liveSession();
     if (live && live.id !== id) throw new AppError('LIVE', 'يوجد أخذ حضور مفتوح لشعبة أخرى، أنهِه أولاً');
     ses.status = 'open';
@@ -711,6 +740,16 @@ export class TeacherData {
   }
 
   // ---------------------------------------------------------------- stats
+  /**
+   * What a student is in a lecture, or null when the lecture does not count: a student who joined the list after it is not
+   * absent from it, unless the teacher marked something by hand. A lecture from paper counts for the list it was entered with.
+   */
+  markOf(ses, st) {
+    const rec = this.getRecord(ses.id, st.id);
+    if (rec) return rec.status;
+    return st.createdAt > (ses.enteredAt || ses.endedAt || (ses.status === 'open' ? this.now() : ses.startedAt)) ? null : 'absent';
+  }
+
   /** Per-student counters over the closed sessions of a section. */
   studentStats(sectionId) {
     const sessions = this.sessionsOf(sectionId).filter((s) => s.status === 'closed');
@@ -719,10 +758,9 @@ export class TeacherData {
     for (const st of this.studentsOf(sectionId)) {
       const c = { present: 0, late: 0, excused: 0, absent: 0, pending: 0, total: 0 };
       for (const ses of sessions) {
-        // A student added after a lecture is not counted absent for it.
-        if (st.createdAt > (ses.endedAt || ses.startedAt)) continue;
+        const status = this.markOf(ses, st);
+        if (!status) continue;
         c.total++;
-        const status = this.getRecord(ses.id, st.id)?.status || 'absent';
         c[status] = (c[status] || 0) + 1;
       }
       const j = judge({ held: c.total, absent: c.absent + c.pending, excused: c.excused }, rules);
@@ -740,10 +778,11 @@ export class TeacherData {
   }
 
   sessionCounts(ses) {
-    const students = this.studentsOf(ses.sectionId).filter((st) => st.createdAt <= (ses.endedAt || this.now()) || this.getRecord(ses.id, st.id));
-    const c = { total: students.length, present: 0, late: 0, excused: 0, pending: 0, absent: 0 };
-    for (const st of students) {
-      const status = this.getRecord(ses.id, st.id)?.status || 'absent';
+    const c = { total: 0, present: 0, late: 0, excused: 0, pending: 0, absent: 0 };
+    for (const st of this.studentsOf(ses.sectionId)) {
+      const status = this.markOf(ses, st);
+      if (!status) continue;
+      c.total++;
       c[status] = (c[status] || 0) + 1;
     }
     return c;
@@ -810,7 +849,7 @@ export class TeacherData {
       if (!s || !s.id || !secIds.has(s.sectionId)) continue;
       const startedAt = toInt(s.startedAt, now);
       this.d.sessions.push({
-        id: String(s.id), sectionId: s.sectionId, startedAt, endedAt: s.endedAt ? toInt(s.endedAt, startedAt) : startedAt + 60_000,
+        id: String(s.id), sectionId: s.sectionId, startedAt, endedAt: s.endedAt ? toInt(s.endedAt, startedAt) : startedAt + 60_000, ...(s.enteredAt ? { enteredAt: toInt(s.enteredAt, now) } : {}),
         status: 'closed', paused: false, rotateMs: toInt(s.rotateMs, 2000, 1000, 30000), secret: /^[0-9a-f]{64}$/.test(s.secret || '') ? s.secret : randomHex(32), note: cleanText(s.note, 200), u: this.stamp(),
       });
       const recs = {};

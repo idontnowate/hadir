@@ -338,9 +338,8 @@ function addSectionSheet(wb, used, { td, account, section, identity }) {
   students.forEach((st, i) => {
     const c = stats[st.id];
     const marks = sessions.map((ses) => {
-      if (st.createdAt > (ses.endedAt || ses.startedAt)) return '';
-      const r = td.getRecord(ses.id, st.id);
-      return STATUS_CELL[r?.status || 'absent'].text;
+      const status = td.markOf(ses, st);
+      return status ? STATUS_CELL[status].text : '';
     });
     const row = ws.addRow([
       i + 1, st.name, st.studentNo || '', ...marks,
@@ -412,13 +411,14 @@ async function exportSession({ td, account, session, identity }) {
   styleHeader(ws.addRow(head));
   td.studentsOf(session.sectionId).forEach((st, i) => {
     const r = td.getRecord(session.id, st.id);
-    const status = r?.status || 'absent';
-    const row = ws.addRow([i + 1, st.name, st.studentNo || '', STATUS_TEXT[status], r?.at ? fmtTime(r.at) : '', r ? METHOD_TEXT[r.method] || '' : '']);
+    const status = td.markOf(session, st); // null: not in the list yet
+    const row = ws.addRow([i + 1, st.name, st.studentNo || '', status ? STATUS_TEXT[status] : '', r?.at && !session.enteredAt ? fmtTime(r.at) : '', r ? METHOD_TEXT[r.method] || '' : '']);
     row.eachCell({ includeEmpty: true }, (cell, col) => {
       cell.border = BORDER;
       cell.font = { name: 'Arial', size: 11 };
       cell.alignment = { horizontal: col === 2 ? 'right' : 'center' };
     });
+    if (!status) return;
     const sty = STATUS_CELL[status];
     row.getCell(4).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: sty.fill } };
     row.getCell(4).font = { name: 'Arial', bold: true, color: { argb: sty.font } };

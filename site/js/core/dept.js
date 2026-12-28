@@ -13,7 +13,7 @@ function tidy(key, x) {
   const kind = docKind(key);
   if (kind === 'sec') return { ...x, name: text(x.name), stage: text(x.stage), shift: x.shift === 'evening' ? 'evening' : 'morning' };
   if (kind === 'stu') return { ...x, name: text(x.name) || '—', studentNo: text(x.studentNo), phone: text(x.phone) };
-  if (kind === 'ses') return { ...x, startedAt: time(x.startedAt), endedAt: time(x.endedAt) || null };
+  if (kind === 'ses') return { ...x, startedAt: time(x.startedAt), endedAt: time(x.endedAt) || null, enteredAt: time(x.enteredAt) || undefined };
   return x;
 }
 
