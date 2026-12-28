@@ -62,6 +62,21 @@ create index if not exists hadir_scans_open on public.hadir_scans(account_id, id
 create index if not exists hadir_scans_device on public.hadir_scans(account_id, device, received_at);
 create index if not exists hadir_scans_received on public.hadir_scans(received_at);
 
+-- students' accounts that are open on a phone (or were signed out of a moment ago), see "students' accounts" below
+create table if not exists public.hadir_seats (
+  account_id  uuid not null references public.hadir_accounts(id) on delete cascade,  -- the teacher
+  ex          text not null,          -- exam number and personal code of the student (hadir__exam_key)
+  code        text not null,
+  phone       text not null,          -- hash of the secret id of the phone
+  since       timestamptz not null,   -- signed in on this phone
+  closed_at   timestamptz,            -- signed out
+  next_phone  text,                   -- another phone that asked for the account
+  next_at     timestamptz,            -- and when it can have it
+  free_at     timestamptz,            -- when the waiting before this sign-in ended: the teacher decides about earlier scans
+  primary key (account_id, ex, code)
+);
+create index if not exists hadir_seats_phone on public.hadir_seats(phone);
+
 create table if not exists public.hadir_rate (
   bucket        text primary key,
   hits          int not null,
@@ -72,8 +87,9 @@ alter table public.hadir_accounts enable row level security;
 alter table public.hadir_logins   enable row level security;
 alter table public.hadir_docs     enable row level security;
 alter table public.hadir_scans    enable row level security;
+alter table public.hadir_seats    enable row level security;
 alter table public.hadir_rate     enable row level security;
-revoke all on table public.hadir_accounts, public.hadir_logins, public.hadir_docs, public.hadir_scans, public.hadir_rate from public, anon, authenticated;
+revoke all on table public.hadir_accounts, public.hadir_logins, public.hadir_docs, public.hadir_scans, public.hadir_seats, public.hadir_rate from public, anon, authenticated;
 revoke all on sequence public.hadir_rev_seq from public, anon, authenticated;
 
 -- ---------------------------------------------------------------- helpers (not callable from the website)
@@ -136,7 +152,7 @@ language sql stable set search_path = public, pg_temp as $$
   select exists (select 1 from hadir_rate where bucket = p_bucket and window_start >= now() - p_window and hits >= p_max)
 $$;
 
--- exam numbers and phone numbers in the form they are compared in
+-- exam numbers (and personal codes) and phone numbers in the form they are compared in
 -- (the same rules as examKey / phoneKey in site/js/core/arabic.js and local/server.py)
 create or replace function public.hadir__exam_key(t text) returns text
 language sql immutable as $$
@@ -155,72 +171,50 @@ $$;
 create index if not exists hadir_docs_exam on public.hadir_docs (public.hadir__exam_key(data ->> 'studentNo'))
   where key like 'stu:%' and not deleted;
 
--- One phone per student, over the lists of all teachers. The teacher's page links a student to the phone of the first
--- accepted scan: data.devices.web = {id, at}. When a teacher allows a new phone the link is removed and remembered:
--- data.released = {web: {id, at}, at}.
-create index if not exists hadir_docs_device on public.hadir_docs ((data #>> '{devices,web,id}'))
-  where key like 'stu:%' and not deleted;
+-- ---------------------------------------------------------------- students' accounts
+-- A student signs in with the exam number and the personal code from the teacher's list (data.code), so an account is
+-- (teacher, exam number, code). It is open on one phone at a time. After signing out nobody can open it, on any phone,
+-- and nobody can sign in on that phone, for hadir__wait(); an account that is open on another phone moves after the same
+-- time. A seat counts only while its code is in the teacher's list: a new code ends the sign-in and the waiting at once.
+create or replace function public.hadir__wait() returns interval
+language sql immutable as $$ select interval '15 minutes' $$;
 
-create or replace function public.hadir__num(v jsonb) returns numeric
-language sql immutable as $$ select case when jsonb_typeof(v) = 'number' then (v #>> '{}')::numeric else 0 end $$;
-
--- does this teacher use the "one phone per student" setting?
-create or replace function public.hadir__binds(p_account uuid) returns boolean
+-- the student of the teacher's list with this exam number and code (both in the form they are compared in)
+create or replace function public.hadir__student(p_account uuid, p_ex text, p_code text) returns jsonb
 language sql stable set search_path = public, pg_temp as $$
-  select coalesce((select data #>> '{settings,deviceBinding}' from hadir_docs where account_id = p_account and key = 'acct'), 'true') <> 'false'
+  select data from hadir_docs
+  where account_id = p_account and key like 'stu:%' and not deleted
+    and hadir__exam_key(data ->> 'studentNo') = p_ex and hadir__exam_key(data ->> 'code') = p_code
+  limit 1
 $$;
 
--- did any teacher allow this student a new phone after the link (p_id, p_at) was made?
-create or replace function public.hadir__released(p_ex text, p_ph text, p_id text, p_at numeric) returns boolean
-language sql stable set search_path = public, pg_temp as $$
-  select exists (
-    select 1 from hadir_docs
-    where key like 'stu:%' and not deleted and hadir__exam_key(data ->> 'studentNo') = p_ex
-      and (p_ph = '' or hadir__phone_key(data ->> 'phone') in ('', p_ph))
-      and hadir__num(data #> '{released,at}') > 0 and p_at <= hadir__num(data #> '{released,at}')
-      and ((data #>> '{released,web,id}') is null               -- no phone was linked in that list: every older link goes
-           or data #>> '{released,web,id}' = p_id               -- this phone was removed
-           or p_at < hadir__num(data #> '{released,web,at}'))   -- a phone from before the removed one
-  )
-$$;
-
--- {bound: true}, or {bound: false, releasedAt} (releasedAt: a teacher allowed this student a new phone after this one), or
--- an error when the phone belongs to another student or the student to another phone. A link is never newer than the
--- moment it was saved, whatever the clock of the teacher's PC says, so another teacher can always release it.
-create or replace function public.hadir__phone_state(p_ex text, p_ph text, p_dev text) returns jsonb
+-- {ok: true, name, exam, since} when a student is signed in on the phone, or {ok: false, wait}: the seconds left until
+-- somebody can sign in on it
+create or replace function public.hadir__phone_state(p_phone text) returns jsonb
 language plpgsql stable set search_path = public, pg_temp as $$
-declare r record;
+declare
+  s hadir_seats;
+  d jsonb;
+  v_wait numeric := 0;
 begin
-  for r in
-    select data ->> 'name' as name, hadir__exam_key(data ->> 'studentNo') as ex, hadir__phone_key(data ->> 'phone') as ph,
-           least(hadir__num(data #> '{devices,web,at}'), extract(epoch from updated_at) * 1000) as at
-    from hadir_docs
-    where key like 'stu:%' and not deleted and data #>> '{devices,web,id}' = p_dev
-      and hadir__exam_key(data ->> 'studentNo') <> '' and hadir__binds(account_id)
-    order by (hadir__exam_key(data ->> 'studentNo') = p_ex) desc, updated_at
-    limit 50
-  loop
-    continue when hadir__released(r.ex, r.ph, p_dev, r.at);
-    if r.ex = p_ex then return jsonb_build_object('bound', true); end if;
-    return jsonb_build_object('error', 'DEVICE_LOCKED', 'name', r.name);
+  for s in select * from hadir_seats where phone = p_phone and (closed_at is null or closed_at > now() - hadir__wait())
+           order by closed_at nulls first, since desc loop
+    d := hadir__student(s.account_id, s.ex, s.code);
+    continue when d is null;
+    if s.closed_at is null then
+      return jsonb_build_object('ok', true, 'name', d ->> 'name', 'exam', d ->> 'studentNo', 'since', hadir__ms(s.since));
+    end if;
+    v_wait := greatest(v_wait, extract(epoch from s.closed_at + hadir__wait() - now()));
   end loop;
-  -- only lists that have the student's phone number: an exam number alone (a list numbered 1, 2, 3...) can be
-  -- another student of another teacher
-  if p_ph <> '' and exists (
-    select 1 from hadir_docs
-    where key like 'stu:%' and not deleted and hadir__exam_key(data ->> 'studentNo') = p_ex
-      and hadir__phone_key(data ->> 'phone') = p_ph
-      and data #>> '{devices,web,id}' <> p_dev and hadir__binds(account_id)
-      and not hadir__released(p_ex, p_ph, data #>> '{devices,web,id}',
-                              least(hadir__num(data #> '{devices,web,at}'), extract(epoch from updated_at) * 1000))
-  ) then
-    return jsonb_build_object('error', 'ACCOUNT_BOUND');
-  end if;
-  return jsonb_build_object('bound', false, 'releasedAt', (
-    select max(hadir__num(data #> '{released,at}')) from hadir_docs
-    where key like 'stu:%' and not deleted and hadir__exam_key(data ->> 'studentNo') = p_ex
-      and data #>> '{released,web,id}' = p_dev));
+  return jsonb_build_object('ok', false, 'wait', ceil(v_wait));
 end $$;
+
+-- the phone lock of version 2.2
+drop function if exists public.hadir__phone_state(text, text, text);
+drop function if exists public.hadir__released(text, text, text, numeric);
+drop function if exists public.hadir__binds(uuid);
+drop function if exists public.hadir__num(jsonb);
+drop index if exists public.hadir_docs_device;
 
 create or replace function public.hadir__account_json(a public.hadir_accounts) returns jsonb
 language sql stable as $$
@@ -265,7 +259,7 @@ $$;
 -- ---------------------------------------------------------------- public API (called from the website)
 create or replace function public.hadir_time() returns jsonb
 language sql volatile security definer set search_path = public, extensions, pg_temp as $$
-  select jsonb_build_object('now', hadir__ms(), 'app', 'hadir')
+  select jsonb_build_object('now', hadir__ms(), 'app', 'hadir', 'schema', 3)
 $$;
 
 create or replace function public.hadir_register(
@@ -493,37 +487,54 @@ begin
   return jsonb_build_object('results', v_out, 'now', hadir__ms());
 end $$;
 
--- a student's phone sends a scan; the teacher's browser decides ('claim' came from student pages before the sign-in)
+-- A student's phone (p_device: its secret id) sends a scan; the teacher's browser decides. The scan carries the account
+-- that is open on the phone (auth), written here: whatever the phone says about it is dropped, and only a hash of the
+-- phone's id is kept. Pages from before the personal codes send no version (v); the teacher's page answers them.
 create or replace function public.hadir_submit(p_code text, p_sid text, p_kind text, p_body jsonb, p_device text) returns jsonb
 language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
 declare
-  v_acc uuid;
+  a hadir_accounts;
+  s hadir_seats;
   v_id bigint;
   v_receipt text := encode(gen_random_bytes(8), 'hex');
-  v_ex text;
+  v_body jsonb;
+  v_phone text := p_device;
   v_state jsonb;
 begin
   if p_code !~ '^[A-Za-z0-9]{8}$' or p_sid !~ '^[A-Za-z0-9]{6,16}$' or p_kind not in ('scan', 'claim')
      or p_device !~ '^[A-Za-z0-9_-]{8,64}$' or jsonb_typeof(p_body) <> 'object' or octet_length(p_body::text) > 4000 then
     return jsonb_build_object('error', 'BAD_REQUEST');
   end if;
-  select id into v_acc from hadir_accounts where code = p_code;
-  if v_acc is null then return jsonb_build_object('error', 'UNKNOWN'); end if;
-  if (select count(*) from hadir_scans where account_id = v_acc and device = p_device and received_at > now() - interval '1 minute') >= 20 then
+  select * into a from hadir_accounts where code = p_code;
+  if a.id is null then return jsonb_build_object('error', 'UNKNOWN'); end if;
+  if p_body ? 'v' then v_phone := hadir__sha(p_device); end if;
+  if (select count(*) from hadir_scans where account_id = a.id and device = v_phone and received_at > now() - interval '1 minute') >= 20 then
     return jsonb_build_object('error', 'RATE');
   end if;
-  if (select count(*) from hadir_scans where account_id = v_acc and result is null) >= 3000 then
+  if (select count(*) from hadir_scans where account_id = a.id and result is null) >= 3000 then
     return jsonb_build_object('error', 'FULL');
   end if;
-  -- the phone of one student cannot register another one, whichever teacher linked it
-  -- (the teacher's page checks its own list again)
-  v_ex := hadir__exam_key(left(p_body ->> 'ex', 80));
-  if v_ex <> '' and hadir__binds(v_acc) then
-    v_state := hadir__phone_state(v_ex, hadir__phone_key(left(p_body ->> 'ph', 40)), coalesce(p_body ->> 'dev', p_device));
-    if v_state ? 'error' then return v_state; end if;
+  v_body := p_body - 'ch' - 'ip' - 'host' - 'auth';
+  if v_body ? 'v' then
+    select * into s from hadir_seats
+    where phone = v_phone and account_id = a.id and closed_at is null and hadir__student(account_id, ex, code) is not null
+    limit 1;
+    if s.phone is null then
+      v_state := hadir__phone_state(v_phone);
+      if not (v_state ->> 'ok')::boolean then
+        return jsonb_build_object('error', 'LOGIN_REQUIRED', 'wait', v_state -> 'wait');
+      end if;
+      -- signed in with the code another teacher gave: this teacher's list has its own
+      return jsonb_build_object('error', case when exists (
+          select 1 from hadir_docs where account_id = a.id and key like 'stu:%' and not deleted
+            and hadir__exam_key(data ->> 'studentNo') = hadir__exam_key(v_state ->> 'exam')
+        ) then 'NEED_CODE' else 'NOT_LISTED' end, 'teacher', a.display_name, 'subject', a.subject);
+    end if;
+    v_body := v_body || jsonb_build_object('dev', v_phone, 'auth', jsonb_strip_nulls(jsonb_build_object(
+      'ex', s.ex, 'code', s.code, 'at', hadir__ms(s.since), 'free', hadir__ms(s.free_at))));
   end if;
   insert into hadir_scans (account_id, sid, kind, body, device, receipt)
-  values (v_acc, p_sid, p_kind, p_body - 'ch' - 'ip' - 'host', p_device, v_receipt)
+  values (a.id, p_sid, p_kind, v_body, v_phone, v_receipt)
   returning id into v_id;
   return jsonb_build_object('id', v_id, 'receipt', v_receipt, 'now', hadir__ms());
 end $$;
@@ -578,32 +589,24 @@ begin
   return jsonb_build_object('n', v_n);
 end $$;
 
--- the student page signs in with the exam number and phone number of the deanship list a teacher added.
--- It shows the student their name, catches typing mistakes, and keeps one phone per student: p_dev is the secret id of
--- the phone. Each scan is checked again by the teacher's browser against the list of that lecture's section.
-drop function if exists public.hadir_student_login(text, text);
-create or replace function public.hadir_student_login(p_exam text, p_phone text, p_dev text default null) returns jsonb
-language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+-- pages from before the personal codes sign in with the exam number and the phone number of the list: it shows the name
+-- and catches typing mistakes, and opens nothing
+create or replace function public.hadir__login_by_phone(p_exam text, p_phone text) returns jsonb
+language plpgsql volatile set search_path = public, extensions, pg_temp as $$
 declare
   v_ex text := hadir__exam_key(left(coalesce(p_exam, ''), 80));
   v_ph text := hadir__phone_key(left(coalesce(p_phone, ''), 40));
   v_ip text := hadir__client_ip();
-  v_state jsonb;
   v_found boolean := false;
   v_hit jsonb;
   v_open jsonb;
   d jsonb;
 begin
   if v_ex = '' or length(v_ex) > 40 then return jsonb_build_object('error', 'BAD_INPUT'); end if;
-  if p_dev ~ '^[A-Za-z0-9_-]{8,64}$' then v_state := hadir__phone_state(v_ex, v_ph, p_dev); end if;
-  -- a whole class can share one address (the college network, or the phone company's), so the address
-  -- limit is wide; wrong numbers from one address, and tries on one exam number, are limited more tightly.
-  -- A phone already linked to this student is not guessing: it only asks whether it is still linked.
-  if (v_state ->> 'bound') is distinct from 'true'
-     and (hadir__full('slogin-bad:' || v_ip, 60, interval '10 minutes')
-          or not hadir__hit('slogin:' || v_ip, 600, interval '10 minutes')
-          or not hadir__hit('slogin-exam:' || v_ex, 15, interval '10 minutes')
-          or not hadir__hit('slogin:all', 30000, interval '1 hour')) then
+  if hadir__full('slogin-bad:' || v_ip, 60, interval '10 minutes')
+     or not hadir__hit('slogin:' || v_ip, 600, interval '10 minutes')
+     or not hadir__hit('slogin-exam:' || v_ex, 15, interval '10 minutes')
+     or not hadir__hit('slogin:all', 30000, interval '1 hour') then
     return jsonb_build_object('error', 'RATE');
   end if;
   for d in
@@ -620,11 +623,134 @@ begin
     perform hadir__hit('slogin-bad:' || v_ip, 1000000, interval '10 minutes');
     return jsonb_build_object('error', case when v_found then 'BAD_PHONE' else 'NO_EXAM' end);
   end if;
-  if v_state ? 'error' then return v_state; end if;
   d := coalesce(v_hit, v_open);
-  -- phoneListed false: the teacher's list has no phone for this exam number, so the number alone signed in
-  return jsonb_build_object('ok', true, 'name', d ->> 'name', 'exam', d ->> 'studentNo', 'phoneListed', v_hit is not null,
-                            'bound', v_state -> 'bound', 'releasedAt', v_state -> 'releasedAt', 'now', hadir__ms());
+  return jsonb_build_object('ok', true, 'name', d ->> 'name', 'exam', d ->> 'studentNo', 'phoneListed', v_hit is not null, 'now', hadir__ms());
+end $$;
+
+-- A student signs in on a phone (p_dev: its secret id) with the exam number and the personal code of a teacher's list, and
+-- opens the account with every teacher whose list has this number and code. p_teacher (the code inside the QR code) asks
+-- one teacher only: a student has a code from each teacher, unless the deanship's list came with the codes.
+-- PHONE_WAIT / ACCOUNT_WAIT {wait}: signed out less than hadir__wait() ago. PHONE_OTHER {name}: another student is signed in.
+-- ACCOUNT_OPEN {wait}: open on another phone; it can move to this one after `wait` seconds (within a day).
+drop function if exists public.hadir_student_login(text, text);
+drop function if exists public.hadir_student_login(text, text, text);
+create or replace function public.hadir_student_login(p_exam text, p_phone text default null, p_dev text default null,
+                                                      p_code text default null, p_teacher text default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_ex text := hadir__exam_key(left(coalesce(p_exam, ''), 80));
+  v_code text := hadir__exam_key(left(coalesce(p_code, ''), 80));
+  v_ip text := hadir__client_ip();
+  v_phone text;
+  v_teacher uuid;
+  v_lists uuid[];
+  v_listed int;
+  v_coded int;
+  v_wait numeric;
+  v_free timestamptz;
+  v_error text;
+  d jsonb;
+  s hadir_seats;
+begin
+  if p_code is null then return hadir__login_by_phone(p_exam, p_phone); end if;
+  if v_ex = '' or length(v_ex) > 40 or v_code = '' or coalesce(p_dev, '') !~ '^[A-Za-z0-9_-]{8,64}$' then
+    return jsonb_build_object('error', 'BAD_INPUT');
+  end if;
+  if p_teacher is not null then
+    select id into v_teacher from hadir_accounts where code = p_teacher;
+    if v_teacher is null then return jsonb_build_object('error', 'UNKNOWN'); end if;
+  end if;
+  -- a whole class can share one address (the college network, or the phone company's), so the address limits are wide.
+  -- What stops guessing is the limit on wrong codes for one exam number.
+  if hadir__full('code-bad:' || v_ip, 200, interval '10 minutes') or hadir__full('code-ex:' || v_ex, 10, interval '15 minutes')
+     or not hadir__hit('slogin:' || v_ip, 600, interval '10 minutes') or not hadir__hit('slogin:all', 30000, interval '1 hour') then
+    return jsonb_build_object('error', 'RATE');
+  end if;
+  v_phone := hadir__sha(p_dev);
+  perform pg_advisory_xact_lock(hashtextextended('hadir-phone:' || v_phone, 0));  -- one change at a time per phone and per student
+  perform pg_advisory_xact_lock(hashtextextended('hadir-student:' || v_ex, 0));
+  v_wait := (hadir__phone_state(v_phone) ->> 'wait')::numeric;
+  if v_wait > 0 then return jsonb_build_object('error', 'PHONE_WAIT', 'wait', v_wait); end if;
+
+  select count(*), count(*) filter (where hadir__exam_key(data ->> 'code') <> ''),
+         array_agg(distinct account_id) filter (where hadir__exam_key(data ->> 'code') = v_code)
+    into v_listed, v_coded, v_lists
+  from hadir_docs
+  where key like 'stu:%' and not deleted and hadir__exam_key(data ->> 'studentNo') = v_ex
+    and (v_teacher is null or account_id = v_teacher);
+  if v_lists is null then
+    if v_listed > 0 and v_coded = 0 then return jsonb_build_object('error', 'NO_CODE'); end if;  -- the teacher has not made the codes yet
+    perform hadir__hit('code-bad:' || v_ip, 1000000, interval '10 minutes');
+    if v_listed > 0 then perform hadir__hit('code-ex:' || v_ex, 1000000, interval '15 minutes'); end if;
+    return jsonb_build_object('error', case when v_listed > 0 then 'BAD_CODE' else 'NO_EXAM' end);
+  end if;
+
+  -- another student is signed in on this phone (two students of one teacher can have the same number, never the same code)
+  for s in select * from hadir_seats where phone = v_phone and closed_at is null
+             and (ex <> v_ex or (account_id = any(v_lists) and code <> v_code)) loop
+    d := hadir__student(s.account_id, s.ex, s.code);
+    if d is not null then return jsonb_build_object('error', 'PHONE_OTHER', 'name', d ->> 'name'); end if;
+  end loop;
+
+  v_wait := 0;
+  for s in select * from hadir_seats where account_id = any(v_lists) and ex = v_ex and code = v_code for update loop
+    if s.closed_at is not null then
+      if s.closed_at > now() - hadir__wait() then
+        v_error := 'ACCOUNT_WAIT';
+        v_wait := greatest(v_wait, extract(epoch from s.closed_at + hadir__wait() - now()));
+      end if;
+    elsif s.phone <> v_phone then
+      if s.next_phone is distinct from v_phone or s.next_at < now() - interval '1 day' then
+        -- the first time this phone asks: everything the student has open on the other phone moves together
+        s.next_at := now() + hadir__wait();
+        update hadir_seats set next_phone = v_phone, next_at = s.next_at where phone = s.phone and ex = v_ex and closed_at is null;
+      end if;
+      if s.next_at > now() then
+        v_error := coalesce(v_error, 'ACCOUNT_OPEN');
+        v_wait := greatest(v_wait, extract(epoch from s.next_at - now()));
+      end if;
+    end if;
+  end loop;
+  if v_error is not null then return jsonb_build_object('error', v_error, 'wait', ceil(v_wait)); end if;
+
+  -- until when this phone, or this account, had to wait
+  select max(case when closed_at is not null then closed_at + hadir__wait() when phone = v_phone then free_at else next_at end) into v_free
+  from hadir_seats
+  where (phone = v_phone or (account_id = any(v_lists) and ex = v_ex and code = v_code)) and hadir__student(account_id, ex, code) is not null;
+
+  insert into hadir_seats as t (account_id, ex, code, phone, since, free_at)
+  select id, v_ex, v_code, v_phone, now(), v_free from unnest(v_lists) as id
+  on conflict (account_id, ex, code) do update set
+    since = case when t.phone = v_phone and t.closed_at is null then t.since else now() end,
+    phone = v_phone, closed_at = null, next_phone = null, next_at = null, free_at = v_free;
+  -- what is left of codes that were replaced
+  delete from hadir_seats t where t.account_id = any(v_lists) and t.ex = v_ex and hadir__student(t.account_id, t.ex, t.code) is null;
+  return hadir__phone_state(v_phone) || jsonb_build_object('now', hadir__ms());
+end $$;
+
+-- who is signed in on this phone, or how long it has to wait
+create or replace function public.hadir_student_state(p_dev text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+begin
+  if coalesce(p_dev, '') !~ '^[A-Za-z0-9_-]{8,64}$' then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  return hadir__phone_state(hadir__sha(p_dev)) || jsonb_build_object('now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_student_logout(p_dev text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_phone text;
+  v_ex text;
+begin
+  if coalesce(p_dev, '') !~ '^[A-Za-z0-9_-]{8,64}$' then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  v_phone := hadir__sha(p_dev);
+  perform pg_advisory_xact_lock(hashtextextended('hadir-phone:' || v_phone, 0));
+  select ex into v_ex from hadir_seats where phone = v_phone and closed_at is null limit 1;
+  if v_ex is not null then
+    perform pg_advisory_xact_lock(hashtextextended('hadir-student:' || v_ex, 0));
+    update hadir_seats set closed_at = now(), next_phone = null, next_at = null where phone = v_phone and closed_at is null;
+  end if;
+  return hadir__phone_state(v_phone) || jsonb_build_object('now', hadir__ms());
 end $$;
 
 -- ---------------------------------------------------------------- permissions
