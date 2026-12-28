@@ -173,7 +173,7 @@
 **الاختبارات:**
 
 ```bash
-node --test tests/core.test.mjs
+node --test tests/core.test.mjs tests/random.test.mjs
 ```
 
 ```bash

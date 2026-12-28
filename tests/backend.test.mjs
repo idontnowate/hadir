@@ -168,10 +168,11 @@ test('documents: push, conflicts and pull', async () => {
     { key: 'acct', base: 0, data: { settings: { rotateSeconds: 2 }, su: 1, profile: { displayName: 'أستاذ', subject: 'كيمياء' }, pu: 1 } },
     { key: 'sec:abcd1234', base: 0, data: { id: 'abcd1234', shift: 'morning', name: 'أ', u: 5 } },
     { key: 'bad key', base: 0, data: {} },
+    { key: 'sec:abcd1235' }, { key: 'sec:abcd1236', data: null }, { key: 'sec:abcd1237', data: [] }, {}, 5,
   ] });
-  assert.equal(p1.results.length, 3);
+  assert.equal(p1.results.length, 8);
   assert.ok(p1.results[0].ok && p1.results[1].ok);
-  assert.equal(p1.results[2].error, 'BAD_INPUT');
+  assert.ok(p1.results.slice(2).every((r) => r.error === 'BAD_INPUT'), 'a document without contents does not stop the others');
   const revAcct = p1.results[0].rev;
   const stale = await rpc('push', { p_token: t, p_docs: [{ key: 'acct', base: 0, data: { su: 2 } }] });
   assert.equal(stale.results[0].conflict, true);
@@ -200,6 +201,9 @@ test('student scans: submit, inbox, resolve, result, limits', async () => {
   assert.equal((await rpc('submit', { p_code: 'ZZZZZZZZ', p_sid: 'SESS000001', p_kind: 'scan', p_body: {}, p_device: dev })).error, 'UNKNOWN');
   assert.equal((await rpc('submit', { p_code: code, p_sid: 'x', p_kind: 'scan', p_body: {}, p_device: dev })).error, 'BAD_REQUEST');
   assert.equal((await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { big: 'x'.repeat(5000) }, p_device: dev })).error, 'BAD_REQUEST');
+  for (const odd of [{ p_code: null }, { p_sid: null }, { p_kind: null }, { p_kind: 'x' }, { p_body: null }, { p_body: [] }, { p_device: null }, { p_device: '' }]) {
+    assert.equal((await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: {}, p_device: dev, ...odd })).error, 'BAD_REQUEST', JSON.stringify(odd));
+  }
   const s = await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 3, tok: 'abc', dev, ch: 'lan', ip: '1.2.3.4', host: 'forged', auth: { ex: '1', code: '123456' } }, p_device: dev });
   assert.ok(s.id && s.receipt, JSON.stringify(s));
   assert.equal((await rpc('result', { p_id: s.id, p_receipt: 'wrong' })).error, 'NOT_FOUND');
@@ -543,7 +547,9 @@ test('departments: a head accepts teachers, reads their attendance and gives the
 
   // the official lists
   const grp = (id, students) => ({ key: `grp:${id}`, data: { id, stage: 'الثانية', shift: 'morning', name: 'أ', students } });
-  assert.equal((await call(head, 'dept_list_save', { p_docs: [{ key: 'sec:abcd', data: {} }] })).error, 'BAD_INPUT');
+  for (const odd of [{ key: 'sec:abcd', data: {} }, { key: 'grp:abcd1234' }, { key: 'grp:abcd1234', data: null }, {}, 5]) {
+    assert.equal((await call(head, 'dept_list_save', { p_docs: [odd] })).error, 'BAD_INPUT', JSON.stringify(odd));
+  }
   let saved = await call(head, 'dept_list_save', { p_docs: [grp('group1', [{ id: 's1', name: 'أحمد علي', studentNo: `${n}1`, code: '482913' }]), grp('group2', [])] });
   assert.equal(saved.n, 2);
   m = (await call(ali, 'dept')).dept;

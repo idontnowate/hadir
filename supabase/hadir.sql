@@ -530,7 +530,7 @@ begin
   for d in select * from jsonb_array_elements(p_docs) loop
     v_key := d ->> 'key';
     v_base := coalesce((d ->> 'base')::bigint, 0);
-    if v_key is null or v_key !~ '^(acct|(sec|stu|ses):[A-Za-z0-9_-]{4,40})$' or jsonb_typeof(d -> 'data') <> 'object'
+    if v_key is null or v_key !~ '^(acct|(sec|stu|ses):[A-Za-z0-9_-]{4,40})$' or coalesce(jsonb_typeof(d -> 'data'), '') <> 'object'
        or octet_length((d -> 'data')::text) > 262144 then
       v_out := v_out || jsonb_build_array(jsonb_build_object('key', v_key, 'error', 'BAD_INPUT'));
       continue;
@@ -572,8 +572,8 @@ declare
   v_phone text := p_device;
   v_state jsonb;
 begin
-  if p_code !~ '^[A-Za-z0-9]{8}$' or p_sid !~ '^[A-Za-z0-9]{6,16}$' or p_kind not in ('scan', 'claim')
-     or p_device !~ '^[A-Za-z0-9_-]{8,64}$' or jsonb_typeof(p_body) <> 'object' or octet_length(p_body::text) > 4000 then
+  if (p_code ~ '^[A-Za-z0-9]{8}$' and p_sid ~ '^[A-Za-z0-9]{6,16}$' and p_kind in ('scan', 'claim')
+     and p_device ~ '^[A-Za-z0-9_-]{8,64}$' and jsonb_typeof(p_body) = 'object' and octet_length(p_body::text) <= 4000) is not true then
     return jsonb_build_object('error', 'BAD_REQUEST');
   end if;
   select * into a from hadir_accounts where code = p_code;
@@ -1105,7 +1105,7 @@ begin
   if jsonb_typeof(p_docs) <> 'array' or jsonb_array_length(p_docs) > 50 then return jsonb_build_object('error', 'BAD_INPUT'); end if;
   perform 1 from hadir_depts where id = v_dept for update;
   for d in select * from jsonb_array_elements(p_docs) loop
-    if coalesce(d ->> 'key', '') !~ '^grp:[A-Za-z0-9_-]{4,40}$' or jsonb_typeof(d -> 'data') <> 'object' or octet_length((d -> 'data')::text) > 262144 then
+    if coalesce(d ->> 'key', '') !~ '^grp:[A-Za-z0-9_-]{4,40}$' or coalesce(jsonb_typeof(d -> 'data'), '') <> 'object' or octet_length((d -> 'data')::text) > 262144 then
       return jsonb_build_object('error', 'BAD_INPUT');
     end if;
     insert into hadir_lists (dept_id, key, data, rev, deleted)

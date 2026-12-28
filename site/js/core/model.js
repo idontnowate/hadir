@@ -53,6 +53,10 @@ export function sanitizeInst(patch, base) {
   return out;
 }
 
+// Saved documents may come from an older page or another program: a value of the wrong kind counts as missing.
+const plain = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+const when = (v) => (Number.isFinite(v) && v > 0 && v < 8.64e15 ? v : 0);
+
 export const PRESENT = new Set(['present', 'late']);
 export const STATUSES = new Set(['present', 'late', 'excused', 'absent', 'pending']);
 const SHIFTS = new Set(['morning', 'evening']);
@@ -62,7 +66,7 @@ const OLDEST_LECTURE = 400 * 86_400_000;
 
 export function sanitizeSettings(patch, base) {
   const s = { ...base };
-  const p = patch || {};
+  const p = plain(patch) || {};
   if ('rotateSeconds' in p) s.rotateSeconds = toInt(p.rotateSeconds, 2, 1, 30);
   if ('graceSeconds' in p) s.graceSeconds = toInt(p.graceSeconds, 8, 2, 60);
   if ('lateAfterMinutes' in p) s.lateAfterMinutes = toInt(p.lateAfterMinutes, 0, 0, 240);
@@ -82,8 +86,8 @@ export const docKind = (key) => (key === 'acct' ? 'acct' : String(key).slice(0, 
 function pickLww(a, b) {
   if (!a) return b || null;
   if (!b) return a;
-  const ua = a.u || 0;
-  const ub = b.u || 0;
+  const ua = when(a.u);
+  const ub = when(b.u);
   if (ua !== ub) return ua > ub ? a : b;
   return stableStringify(a) >= stableStringify(b) ? a : b;
 }
@@ -94,21 +98,17 @@ export function mergeDoc(key, a, b) {
   if (!b) return a;
   const kind = docKind(key);
   if (kind === 'acct') {
-    const sa = (a.su || 0) > (b.su || 0) || ((a.su || 0) === (b.su || 0) && stableStringify(a.settings) >= stableStringify(b.settings));
-    const pa = (a.pu || 0) > (b.pu || 0) || ((a.pu || 0) === (b.pu || 0) && stableStringify(a.profile) >= stableStringify(b.profile));
-    return {
-      settings: sa ? a.settings : b.settings,
-      su: sa ? a.su || 0 : b.su || 0,
-      profile: pa ? a.profile : b.profile,
-      pu: pa ? a.pu || 0 : b.pu || 0,
-    };
+    const newer = (part, u) => (when(a[u]) !== when(b[u]) ? when(a[u]) > when(b[u]) : stableStringify(a[part]) >= stableStringify(b[part]));
+    const s = newer('settings', 'su') ? a : b;
+    const p = newer('profile', 'pu') ? a : b;
+    return { settings: s.settings ?? null, su: when(s.su), profile: p.profile ?? null, pu: when(p.pu) };
   }
   const base = pickLww(a, b);
   if (a.del || b.del) return base;
   if (kind === 'stu') return withLatestCode(base, base === a ? b : a);
   if (kind !== 'ses') return base;
-  const ra = a.records || {};
-  const rb = b.records || {};
+  const ra = plain(a.records) || {};
+  const rb = plain(b.records) || {};
   const records = {};
   for (const id of new Set([...Object.keys(ra), ...Object.keys(rb)])) records[id] = pickLww(ra[id], rb[id]);
   return { ...base, records };
@@ -119,10 +119,10 @@ export function mergeDoc(key, a, b) {
  * from before the codes (an older page) does not remove it. `u` grows, so that older pages take the result too.
  */
 function withLatestCode(base, other) {
-  const newer = (other.cu || 0) > (base.cu || 0) || ((other.cu || 0) === (base.cu || 0) && !base.code);
+  const newer = when(other.cu) > when(base.cu) || (when(other.cu) === when(base.cu) && !base.code);
   if (!newer || !other.code || (other.code === base.code && other.cu === base.cu)) return base;
   const { cu, ...rest } = base;
-  return { ...rest, code: other.code, ...(other.cu ? { cu: other.cu } : {}), u: (base.u || 0) + 1 };
+  return { ...rest, code: other.code, ...(other.cu ? { cu: other.cu } : {}), u: when(base.u) + 1 };
 }
 
 const liveRec = (r) => (r && r.status !== 'absent' ? r : null);
@@ -244,13 +244,14 @@ export class TeacherData {
 
   applyDoc(key, data) {
     const d = this.d;
+    if (typeof key !== 'string' || (data && !plain(data))) return; // not a document of this page
     if (key === 'acct') {
       if (!data) return;
-      const saved = data.settings || {};
+      const saved = plain(data.settings) || {};
       d.settings = sanitizeSettings(saved, { ...DEFAULT_SETTINGS, ...saved, absence: savedRules(saved) });
-      d.su = data.su || 0;
+      d.su = when(data.su);
       d.profile = { displayName: cleanText(data.profile?.displayName, 80), subject: cleanText(data.profile?.subject, 80) };
-      d.pu = data.pu || 0;
+      d.pu = when(data.pu);
       this.lastU = Math.max(this.lastU, d.su, d.pu);
       return;
     }
@@ -262,16 +263,16 @@ export class TeacherData {
     delete d.tombs[key];
     if (kind === 'ses') delete d.records[id];
     if (!data) return;
-    this.lastU = Math.max(this.lastU, data.u || 0, data.cu || 0);
+    this.lastU = Math.max(this.lastU, when(data.u), when(data.cu));
     if (data.del) {
-      d.tombs[key] = { id, del: 1, u: data.u || 0 };
+      d.tombs[key] = { id, del: 1, u: when(data.u) };
       return;
     }
     if (kind === 'ses') {
       const { records, ...ses } = data;
       d.sessions.push({ ...ses, id });
-      d.records[id] = { ...(records || {}) };
-      for (const r of Object.values(d.records[id])) this.lastU = Math.max(this.lastU, r?.u || 0);
+      d.records[id] = { ...plain(records) };
+      for (const r of Object.values(d.records[id])) this.lastU = Math.max(this.lastU, when(r?.u));
     } else {
       d[list].push({ ...data, id });
     }

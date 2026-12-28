@@ -1048,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
             out = {'error': e.code}
             out.update(e.extra)
             return self.send_json(out)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return self.send_json({'error': 'BAD_INPUT'})
         except Exception as e:  # keep serving the class even if one request fails
             sys.stderr.write('خطأ: %r\n' % (e,))
