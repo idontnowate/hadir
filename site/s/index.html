@@ -6,8 +6,8 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; font-src 'self'; connect-src 'self' https:; object-src 'none'; base-uri 'self'">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#0f766e">
-  <meta name="description" content="صفحة الطالب في نظام حاضر: امسح رمز الحضور لتسجيل حضورك">
+  <meta name="theme-color" content="#0b3733">
+  <meta name="description" content="صفحة الطالب في نظام حاضر: امسح رمز الحضور لتسجيل حضورك، وتابع غيابك في كل مادة">
   <title>حاضر - تسجيل حضور الطالب</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
@@ -17,73 +17,69 @@
 <body class="booting">
 
   <!-- ============================================================ sign in -->
-  <section id="view-login" class="view" hidden>
-    <div class="login-hero">
+  <div id="view-login" class="view" hidden>
+    <header class="login-hero">
       <img class="login-logo" src="../assets/logo.svg" alt="">
-      <h1>حاضر</h1>
-      <p>تسجيل حضور الطالب</p>
-    </div>
-    <form id="login-form" class="card login-card" novalidate autocomplete="off">
-      <h2 id="login-title">تسجيل الدخول</h2>
-      <p id="login-lead" class="login-lead"></p>
-      <label class="field"><span>الرقم الامتحاني</span>
-        <input id="login-exam" class="input ltr" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="next">
-      </label>
-      <label class="field"><span>الرمز الشخصي</span>
-        <input id="login-code" class="input ltr code" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="go">
-      </label>
-      <button id="login-letters" class="link" type="button">رقمي أو رمزي يحتوي حروفاً</button>
-      <p id="login-error" class="error" role="alert"></p>
-      <button id="login-btn" class="btn primary block lg" type="submit">دخول</button>
-      <button id="login-cancel" class="btn ghost block" type="button" hidden>رجوع</button>
-    </form>
-    <section id="login-wait" class="card wait-card" hidden>
-      <div class="sheet-icon pending" data-icon="hourglass"></div>
-      <h2 id="wait-title"></h2>
-      <p id="wait-text"></p>
-      <div id="wait-clock" class="wait-clock" role="timer" dir="ltr"></div>
-      <p id="wait-until" class="muted"></p>
-      <button id="wait-cancel" class="btn ghost block" type="button">الدخول بحساب آخر</button>
-    </section>
-    <section id="login-held" class="card notice queued" hidden>
-      <div class="notice-head"><span class="n-ic" data-icon="qr"></span><b>تم حفظ مسح رمز الحضور</b></div>
-      <p id="login-held-text"></p>
-    </section>
-    <section id="ios-card" class="card notice install" hidden>
-      <div class="notice-head"><span class="n-ic" data-icon="share"></span><b class="grow" id="ios-title"></b><button id="ios-close" class="icon-btn mini" aria-label="إخفاء" data-icon="x"></button></div>
-      <p id="ios-text"></p>
-    </section>
-    <ul class="features">
-      <li><span class="f-ic" data-icon="key"></span><div><b>رمزك الشخصي لك وحدك</b><small>يعطيك إياه الأستاذ. لا تعطه لأحد، فمن يعرفه يستطيع الدخول بحسابك.</small></div></li>
-      <li><span class="f-ic" data-icon="wifiOff"></span><div><b>يعمل بدون إنترنت</b><small>يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال.</small></div></li>
-    </ul>
-    <button id="login-help" class="btn ghost block login-help" type="button"><span data-icon="help"></span> طريقة الاستخدام</button>
-  </section>
+      <div><h1>حاضر</h1><p>تسجيل حضور الطالب</p></div>
+    </header>
+    <main class="login-main">
+      <form id="login-form" class="card login-card" novalidate autocomplete="off" aria-labelledby="login-title">
+        <h2 id="login-title">تسجيل الدخول</h2>
+        <p id="login-lead" class="login-lead"></p>
+        <label class="field"><span>الرقم الامتحاني</span>
+          <input id="login-exam" class="input ltr" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="next">
+        </label>
+        <label class="field"><span>الرمز الشخصي</span>
+          <input id="login-code" class="input ltr code" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="go">
+        </label>
+        <button id="login-letters" class="link" type="button">رقمي أو رمزي يحتوي حروفاً</button>
+        <p id="login-error" class="error" role="alert"></p>
+        <button id="login-btn" class="btn primary block lg" type="submit">دخول</button>
+        <button id="login-cancel" class="btn ghost block" type="button" hidden>رجوع</button>
+      </form>
+      <section id="login-wait" class="card wait-card" aria-labelledby="wait-title" hidden>
+        <div class="sheet-icon pending" data-icon="hourglass"></div>
+        <h2 id="wait-title"></h2>
+        <p id="wait-text"></p>
+        <div id="wait-clock" class="wait-clock" role="timer" dir="ltr"></div>
+        <p id="wait-until" class="muted"></p>
+        <button id="wait-cancel" class="btn ghost block" type="button">الدخول بحساب آخر</button>
+      </section>
+      <section id="login-held" class="card notice queued" hidden>
+        <div class="notice-head"><span class="n-ic" data-icon="qr"></span><b>تم حفظ مسح رمز الحضور</b></div>
+        <p id="login-held-text"></p>
+      </section>
+      <section id="ios-card" class="card notice install" hidden>
+        <div class="notice-head"><span class="n-ic" data-icon="share"></span><b class="grow" id="ios-title"></b><button id="ios-close" class="icon-btn mini" aria-label="إخفاء" data-icon="x"></button></div>
+        <p id="ios-text"></p>
+      </section>
+      <ul class="features">
+        <li><span class="f-ic" data-icon="key"></span><div><b>رمزك الشخصي لك وحدك</b><small>يعطيك إياه الأستاذ. لا تعطه لأحد، فمن يعرفه يستطيع الدخول بحسابك.</small></div></li>
+        <li><span class="f-ic" data-icon="wifiOff"></span><div><b>يعمل بدون إنترنت</b><small>يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال.</small></div></li>
+      </ul>
+      <button id="login-help" class="btn block login-help" type="button"><span data-icon="help"></span> طريقة الاستخدام</button>
+    </main>
+  </div>
 
   <!-- ============================================================ home -->
-  <section id="view-home" class="view" hidden>
+  <div id="view-home" class="view" hidden>
     <header class="top">
       <div class="top-row">
-        <div class="brand"><img src="../assets/logo.svg" alt=""><div><b>حاضر</b><small>تسجيل حضور الطالب</small></div></div>
+        <div class="brand"><img src="../assets/logo.svg" alt=""><h1>حاضر</h1></div>
         <button id="btn-help" class="icon-btn" aria-label="طريقة الاستخدام" data-icon="help"></button>
       </div>
       <button id="btn-profile" class="me" hidden>
-        <span id="me-initials" class="me-av"></span>
         <span class="me-text"><b id="me-name"></b><small id="me-sub"></small></span>
         <span id="me-state" class="me-edit"></span>
+      </button>
+      <button id="btn-scan" class="scan-btn" aria-describedby="scan-tip">
+        <span class="scan-core" data-icon="qr"></span>
+        <b class="scan-label">امسح رمز الحضور</b>
+        <span id="scan-tip" class="scan-tip">وجّه الكاميرا نحو الرمز الظاهر على شاشة الأستاذ</span>
       </button>
     </header>
 
     <main class="home-main">
-      <div class="scan-area">
-        <button id="btn-scan" class="scan-btn">
-          <span class="scan-ring"></span>
-          <span class="scan-core" data-icon="qr"></span>
-        </button>
-        <b class="scan-label">امسح رمز الحضور</b>
-        <p id="scan-tip" class="scan-tip">وجّه الكاميرا نحو الرمز الظاهر على شاشة الأستاذ</p>
-      </div>
-
       <section id="install-card" class="card notice install" hidden>
         <div class="notice-head"><span class="n-ic" data-icon="download"></span><b class="grow">ثبّت صفحة الحضور على هاتفك</b><button id="install-close" class="icon-btn mini" aria-label="إخفاء" data-icon="x"></button></div>
         <p>تفتحها بلمسة واحدة، وتعمل حتى بدون إنترنت.</p>
@@ -102,28 +98,34 @@
         <button id="btn-sync" class="btn block"></button>
       </section>
 
-      <section class="card history-card">
-        <div class="card-head"><b>سجل الحضور</b><span id="history-count" class="count"></span></div>
+      <section id="absence-card" class="card" aria-labelledby="absence-h" hidden>
+        <div class="card-head"><h2 id="absence-h">غيابي</h2><span id="absence-at" class="grow muted"></span><button id="btn-absence" class="icon-btn mini" aria-label="تحديث الغياب" data-icon="refresh"></button></div>
+        <ul id="absence" class="absence"></ul>
+      </section>
+
+      <section class="card" aria-labelledby="history-h">
+        <div class="card-head"><h2 id="history-h">تسجيلاتي من هذا الهاتف</h2><span id="history-count" class="count"></span></div>
         <ul id="history" class="history"></ul>
+        <button id="btn-more" class="btn ghost block" hidden>عرض الكل</button>
       </section>
       <p id="setup-error" class="error center" role="alert" hidden></p>
     </main>
-  </section>
+  </div>
 
   <!-- ============================================================ camera -->
-  <section id="view-scan" class="view scan" hidden>
+  <main id="view-scan" class="view scan" hidden>
     <video id="video" playsinline muted></video>
     <div class="scan-mask"><div class="scan-window"><i></i><i></i><i></i><i></i><span class="scan-line"></span></div></div>
     <div class="scan-top">
       <button id="scan-close" class="icon-btn dark" aria-label="إغلاق" data-icon="x"></button>
-      <b>امسح رمز الحضور</b>
+      <h1>امسح رمز الحضور</h1>
       <span class="icon-btn-space"></span>
     </div>
     <div class="scan-bottom">
-      <p id="scan-msg" class="scan-msg">وجّه الكاميرا نحو الرمز الظاهر على شاشة الأستاذ</p>
+      <p id="scan-msg" class="scan-msg" role="status">وجّه الكاميرا نحو الرمز الظاهر على شاشة الأستاذ</p>
       <label id="zoom" class="zoom" hidden><span data-icon="zoom"></span><input id="zoom-range" type="range" min="1" max="2" step="0.1" value="1" aria-label="تكبير"></label>
     </div>
-    <div id="scan-error" class="scan-error" hidden>
+    <div id="scan-error" class="scan-error" role="alert" hidden>
       <div class="card">
         <div class="sheet-icon bad" data-icon="alert"></div>
         <h2>تعذّر تشغيل الكاميرا</h2>
@@ -131,12 +133,13 @@
         <button id="scan-error-close" class="btn primary block">رجوع</button>
       </div>
     </div>
-  </section>
+  </main>
 
-  <div id="sheet" class="sheet-wrap" hidden><div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div><div id="sheet-body"></div></div></div>
+  <div id="sheet" class="sheet-wrap" hidden><div id="sheet-box" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1"><div class="grab"></div><div id="sheet-body"></div></div></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="../config.js"></script>
+  <script src="../js/core/absence.js"></script>
   <script src="icons.js"></script>
   <script src="outbox.js"></script>
   <script src="scanner.js"></script>

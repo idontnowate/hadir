@@ -16,6 +16,7 @@
   var CFG = O.configFrom(self.HADIR_CONFIG, location.href);
   var LOCAL = !!(CFG && CFG.local);
   // the camera works inside the page only on https (or localhost); otherwise the phone's camera app opens the link
+  var A = self.HadirAbsence; // the rules of absence, the same file as on the teacher's page
   var CAN_SCAN = !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   var LOCALE = 'ar-IQ-u-nu-latn';
   var fmtTime = new Intl.DateTimeFormat(LOCALE, { hour: 'numeric', minute: '2-digit' });
@@ -35,6 +36,7 @@
   var flushTimer = null;
   var sheet = { open: false, busy: false, actions: [], kind: '' };
   var installPrompt = null;
+  var showAll = false; // the whole history, not only the last scans
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -55,11 +57,6 @@
     if (n === 2) return forms[1];
     if (n >= 3 && n <= 10) return n + ' ' + forms[2];
     return n + ' ' + forms[3];
-  }
-
-  function initials(name) {
-    var parts = String(name || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
-    return parts.slice(0, 2).map(function (p) { return p[0]; }).join(' ');
   }
 
   function buzz(kind) {
@@ -94,23 +91,29 @@
 
   // ------------------------------------------------------------------ bottom sheet
 
-  /** o: {kind, tone, icon, title, text, tips, details, actions: [{label, cls, icon, close, onClick}], busy} */
+  var focusBack = null; // what had the focus before the sheet
+
+  /** o: {kind, tone, icon, title, text, extra (html), details, steps, tips, log: {title, html}, actions: [{label, cls, icon, close, onClick}], busy} */
   function openSheet(o) {
     hideToast();
+    if (!sheet.open) focusBack = document.activeElement;
     sheet = { open: true, busy: !!o.busy, actions: o.actions || [], kind: o.kind || '' };
     var h = '';
     if (o.busy) h += '<div class="sheet-spin"><span class="spinner big"></span></div>';
     else if (o.icon) h += '<div class="sheet-icon ' + esc(o.tone || 'info') + '">' + icon(o.icon) + '</div>';
-    h += '<h2>' + esc(o.title) + '</h2>';
+    h += '<h2 id="sheet-title">' + esc(o.title) + '</h2>';
     if (o.text) h += '<p class="sheet-text">' + esc(o.text) + '</p>';
+    if (o.extra) h += o.extra;
     if (o.details && o.details.length) {
       h += '<dl class="details">';
       o.details.forEach(function (d) { if (d[1]) h += '<div><dt>' + esc(d[0]) + '</dt><dd>' + esc(d[1]) + '</dd></div>'; });
       h += '</dl>';
     }
+    if (o.steps) h += '<ol class="steps">' + o.steps.map(function (t) { return '<li><span>' + esc(t) + '</span></li>'; }).join('') + '</ol>';
     if (o.tips && o.tips.length) {
       h += '<ul class="tips">' + o.tips.map(function (t) { return '<li>' + icon('info') + '<span>' + esc(t) + '</span></li>'; }).join('') + '</ul>';
     }
+    if (o.log) h += '<h3 id="sheet-log">' + esc(o.log.title) + '</h3><ul class="log" aria-labelledby="sheet-log">' + o.log.html + '</ul>';
     if (sheet.actions.length) {
       h += '<div class="sheet-actions">';
       sheet.actions.forEach(function (a, i) {
@@ -121,7 +124,16 @@
     $('sheet-body').innerHTML = h;
     var el = $('sheet');
     el.hidden = false;
+    behind(true);
+    $('sheet-box').scrollTop = 0;
+    $('sheet-box').focus({ preventScroll: true });
     requestAnimationFrame(function () { el.classList.add('open'); });
+  }
+
+  /** The page under an open sheet cannot be reached, by a keyboard or a screen reader either. */
+  function behind(on) {
+    var views = document.querySelectorAll('.view');
+    for (var i = 0; i < views.length; i++) views[i].inert = on;
   }
 
   function closeSheet() {
@@ -129,6 +141,10 @@
     var el = $('sheet');
     el.classList.remove('open');
     el.hidden = true;
+    behind(false);
+    var el2 = focusBack;
+    focusBack = null;
+    if (el2 && el2 !== document.body && document.contains(el2) && !el2.closest('[hidden]')) el2.focus({ preventScroll: true });
   }
 
   // ------------------------------------------------------------------ help & profile
@@ -137,7 +153,7 @@
     var login = 'ادخل مرة واحدة بالرقم الامتحاني والرمز الشخصي الذي يعطيك إياه الأستاذ. قد يكون لك رمز لدى كل أستاذ، ويُطلب عند أول مسح لديه. لا تعطِ رمزك لأحد.';
     var live = 'الرمز على الشاشة يتغير كل ثانيتين، لذلك صورة الرمز لا تنفع. امسح الرمز الظاهر أمامك مباشرة.';
     var one = 'حسابك يعمل على هاتف واحد. إذا سجّلت الخروج فلا يمكنك الدخول من أي هاتف، ولا يمكن لأحد الدخول من هذا الهاتف، لمدة 15 دقيقة.';
-    var tips = LOCAL
+    var steps = LOCAL
       ? [
         'اتصل بشبكة الواي فاي الخاصة بالقاعة، أو بنقطة الاتصال التي يحددها الأستاذ. لا تحتاج إلى إنترنت.',
         login,
@@ -152,8 +168,9 @@
         live,
         one,
         'إذا لم يتوفر إنترنت يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال. يفضّل أن يكون ذلك قبل نهاية المحاضرة.',
+        'بطاقة «غيابي» تعرض غيابك في كل مادة من سجل الأستاذ، وما بقي لك قبل الحد المسموح به.',
       ];
-    openSheet({ tone: 'info', icon: 'book', title: 'طريقة تسجيل الحضور', tips: tips, actions: [{ label: 'فهمت', cls: 'primary', close: true }] });
+    openSheet({ tone: 'info', icon: 'book', title: 'طريقة تسجيل الحضور', steps: steps, actions: [{ label: 'فهمت', cls: 'primary', close: true }] });
   }
 
   function openProfile() {
@@ -215,6 +232,7 @@
     openSheet({ busy: true, title: 'جارٍ تسجيل الخروج…' });
     return O.signOut(CFG, phone).then(function (a) {
       useAccount(a);
+      dropReport();
       showLogin();
     }, function () {
       closeSheet();
@@ -252,6 +270,7 @@
     if (a === undefined || JSON.stringify(a) === JSON.stringify(account)) return;
     var was = account;
     useAccount(a);
+    if (!isIn()) dropReport();
     if (busy) return; // settle() shows it
     if (!isIn()) {
       if (view !== 'scan') showLogin();
@@ -542,9 +561,7 @@
     if (isIn()) {
       $('me-name').textContent = account.name || 'الرقم الامتحاني ' + account.exam;
       $('me-sub').textContent = account.name ? 'الرقم الامتحاني ' + account.exam : 'لم يتم التحقق من بياناتك بعد';
-      if (account.name) $('me-initials').textContent = initials(account.name);
-      else $('me-initials').innerHTML = icon('user');
-      $('me-state').innerHTML = icon('info');
+      $('me-state').innerHTML = icon('chevronLeft');
     }
     var held = mine.find(function (i) { return i.status === 'held'; });
     $('check-card').hidden = !(held && isOpen());
@@ -563,10 +580,151 @@
     syncBtn.innerHTML = flushing ? '<span class="spinner"></span> جارٍ الإرسال…' : icon('send') + ' إرسال الآن';
 
     renderInstall();
+    renderAbsence();
+    planReport();
+    var shown = showAll ? mine : mine.slice(0, 5);
+    $('btn-more').hidden = shown.length === mine.length;
     $('history-count').textContent = mine.length ? String(mine.length) : '';
     $('history').innerHTML = mine.length
-      ? mine.map(historyRow).join('')
+      ? shown.map(historyRow).join('')
       : '<li class="empty">' + icon('history') + '<b>لا توجد تسجيلات بعد</b><span>بعد أول مسح لرمز الحضور ستظهر محاضراتك هنا</span></li>';
+  }
+
+  // ------------------------------------------------------------------ my absence (from the registers of the teachers)
+
+  var REPORT_AGE = 6 * 3600000;
+  var LEVEL_ICON = { none: 'clock', ok: 'check', notice: 'bell', first: 'alert', final: 'alert', fail: 'circleX' };
+  var MARK = { present: ['ok', 'حاضر'], late: ['late', 'متأخر'], excused: ['queued', 'مجاز'], pending: ['pending', 'بانتظار الأستاذ'], absent: ['bad', 'غائب'] };
+  var report = null; // {exam, at, items}: the last answer, kept for a phone without a connection
+  var reportTimer = null;
+  var reportBusy = false;
+  var reportOff = false; // the server is from before this function
+
+  function myReport() { return report && isIn() && report.exam === myKey() ? report : null; }
+
+  function dropReport() {
+    if (!report) return;
+    report = null;
+    O.setMeta('report', null).catch(function () {});
+  }
+
+  /** The numbers of one subject by the rules of its teacher and department: the same calculation as on the teacher's page. */
+  function judged(x) {
+    var rules = A.rulesFor(x.settings, x.dept, x.planned);
+    var missed = (x.absent || 0) + (x.pending || 0); // a scan the teacher has not accepted yet is not attendance
+    var j = A.judge({ held: x.held, absent: missed, excused: x.excused }, rules);
+    return { x: x, rules: rules, missed: missed, base: j.base, left: j.left, level: j.level, rank: A.LEVELS[j.level].rank, used: missed + (j.byExcuse ? x.excused : 0), share: j.byExcuse ? j.allPct : j.pct };
+  }
+
+  function judgedAll() {
+    var r = myReport();
+    return (r ? r.items : []).map(judged).sort(function (a, b) {
+      return b.rank - a.rank || b.share - a.share || String(a.x.subject).localeCompare(String(b.x.subject), 'ar');
+    });
+  }
+
+  function percent(v) { return '\u200e' + v + '%'; } // the mark keeps the sign after the number inside an Arabic sentence
+  function lectures(n) { return count(n, ['محاضرة واحدة', 'محاضرتين', 'محاضرات', 'محاضرة']); }
+  function absences(n) { return count(n, ['غياب واحد', 'غيابان', 'غيابات', 'غياباً']); }
+  function placeOf(x) { return [x.teacher, x.section ? 'شعبة ' + x.section + ' - ' + (x.shift === 'evening' ? 'مسائي' : 'صباحي') : ''].filter(Boolean).join(' · '); }
+
+  function levelTag(d) {
+    return '<span class="badge b-' + d.level + '">' + icon(LEVEL_ICON[d.level]) + (d.level === 'none' ? 'لم تبدأ' : esc(A.LEVELS[d.level].label) + ' <b>' + percent(d.share) + '</b>') + '</span>';
+  }
+
+  function absenceText(d) {
+    if (d.level === 'none') return 'لم تُسجَّل أي محاضرة بعد.';
+    var had = [d.missed ? '<b>' + absences(d.missed) + '</b> بلا عذر' : '', d.x.excused ? '<b>' + absences(d.x.excused) + '</b> بعذر' : ''].filter(Boolean).join(' و');
+    var text = had ? had + ' من ' + lectures(d.base) + '. ' : 'لم تغب في ' + lectures(d.x.held) + '. ';
+    if (d.level === 'fail') return text + 'تجاوزت الحد المسموح به، راجع القسم.';
+    if (!d.left) return text + 'أي غياب آخر يعني الرسوب بالغياب.';
+    return text + 'يبقى لك ' + absences(d.left) + ' قبل الحد.';
+  }
+
+  function absenceRow(d, i) {
+    var boxes = '';
+    var n = d.level === 'none' ? 0 : d.used + d.left;
+    if (n && n <= 14) {
+      for (var k = 0; k < n; k++) boxes += '<i' + (k < d.used ? ' class="on"' : '') + '></i>';
+      boxes = '<span class="a-boxes" aria-hidden="true">' + boxes + '</span>';
+    }
+    return '<li><button class="a-item lv-' + d.level + '" data-abs="' + i + '"><span class="a-head"><b>' + esc(d.x.subject || 'مادة') + '</b>' + levelTag(d) + '</span>'
+      + '<small>' + esc(placeOf(d.x)) + '</small>' + boxes + '<span class="a-text">' + absenceText(d) + '</span></button></li>';
+  }
+
+  function renderAbsence() {
+    var r = myReport();
+    $('absence-card').hidden = !isOpen() || (reportOff && !r);
+    $('absence-at').textContent = r ? 'حُدّث ' + when(r.at) : '';
+    $('btn-absence').disabled = reportBusy;
+    $('btn-absence').classList.toggle('busy', reportBusy);
+    var list = judgedAll();
+    $('absence').innerHTML = list.length
+      ? list.map(absenceRow).join('')
+      : '<li class="empty">' + (r ? icon('check') + '<b>لا يوجد غياب مسجّل</b><span>تظهر هنا كل مادة بعد أول محاضرة فيها</span>'
+        : '<span>' + (navigator.onLine === false ? 'يظهر غيابك في كل مادة عند عودة الاتصال' : 'جارٍ جلب غيابك من سجل الأساتذة…') + '</span>') + '</li>';
+  }
+
+  function openAbsence(d) {
+    if (!d) return;
+    var x = d.x;
+    openSheet({
+      kind: 'absence',
+      title: x.subject || 'مادة',
+      text: placeOf(x),
+      extra: '<p class="level">' + levelTag(d) + '</p>',
+      details: [
+        ['المحاضرات حتى الآن', x.held + (d.rules.planned ? ' من ' + d.rules.planned : '')],
+        ['الحضور', String((x.present || 0) + (x.late || 0)) + (x.late ? '، منها ' + x.late + ' متأخراً' : '')],
+        ['غياب بلا عذر', String(x.absent || 0)],
+        ['بانتظار قرار الأستاذ', x.pending ? String(x.pending) : ''],
+        ['غياب بعذر', x.excused ? String(x.excused) : ''],
+      ],
+      log: x.last && x.last.length ? {
+        title: 'محاضرة بمحاضرة',
+        html: x.last.map(function (l) {
+          var m = MARK[l.status] || MARK.absent;
+          return '<li><span>' + esc(when(l.at)) + '</span><span class="badge ' + m[0] + '">' + m[1] + '</span></li>';
+        }).join(''),
+      } : null,
+      tips: ['النسبة من ' + lectures(d.base) + ': ' + A.rulesText(d.rules) + '.', 'هذه الأرقام من سجل الأستاذ. إذا وجدت فيها خطأ فراجعه.'],
+      actions: [{ label: 'إغلاق', cls: 'primary', close: true }],
+    });
+  }
+
+  /** Ask the server for the numbers. `byHand`: the student pressed the button, so say what went wrong. */
+  function loadReport(byHand) {
+    if (reportBusy || !CFG || !phone || !isOpen()) return Promise.resolve();
+    var me = myKey();
+    reportBusy = true;
+    renderAbsence();
+    return O.fetchReport(CFG, phone).then(function (r) {
+      if (!r.ok) return refresh(0); // closed on this phone: the screen says why
+      if (myKey() !== me) return null;
+      report = { exam: me, at: Date.now(), items: Array.isArray(r.items) ? r.items : [] };
+      return O.setMeta('report', report).catch(function () { /* storage full or blocked */ });
+    }).catch(function (e) {
+      if (e.code === 'NO_SCHEMA' || e.code === 'NOT_FOUND') reportOff = true;
+      else if (byHand) toast(e.code === 'RATE' ? 'حدّثته مرات كثيرة. حاول بعد بضع دقائق' : LOCAL ? 'لم يتم الوصول إلى خادم القاعة. المعروض آخر نسخة محفوظة' : 'لا يوجد اتصال الآن. المعروض آخر نسخة محفوظة', 'info');
+    }).then(function () {
+      reportBusy = false;
+      if (view === 'home') renderAbsence();
+    });
+  }
+
+  /**
+   * Old numbers are asked for again without a press. A whole class opens the page in the same minute, for the scan: so each
+   * phone waits a different while, and the numbers of the lecture it scanned are there only after the teacher ended it.
+   */
+  function planReport() {
+    if (reportTimer || reportOff || !isOpen()) return;
+    var r = myReport();
+    var news = !!r && items.some(function (i) { return isMine(i) && i.status === 'done' && i.scannedAt > r.at; });
+    if (r && isRecent(r.at, news ? REPORT_AGE / 4 : REPORT_AGE)) return;
+    reportTimer = setTimeout(function () {
+      reportTimer = null;
+      if (document.visibilityState === 'visible' && navigator.onLine !== false && !busy) loadReport(false);
+    }, r ? 5000 + Math.random() * 55000 : 700 + Math.random() * 4000);
   }
 
   function details(it, res) {
@@ -960,6 +1118,7 @@
     $('scan-msg').classList.remove('warn');
     $('scan-error').hidden = true;
     $('zoom').hidden = true;
+    $('scan-close').focus({ preventScroll: true });
     var s = new self.Scanner($('video'), onCode);
     scanner = s;
     return s.start().then(function () {
@@ -989,6 +1148,7 @@
   function closeScanner() {
     stopScanner();
     show('home');
+    $('btn-scan').focus({ preventScroll: true });
     settle();
   }
 
@@ -1014,6 +1174,12 @@
     $('btn-profile').addEventListener('click', openProfile);
     $('btn-help').addEventListener('click', openHelp);
     $('btn-sync').addEventListener('click', retryNow);
+    $('btn-more').addEventListener('click', function () { showAll = true; renderHome(); });
+    $('btn-absence').addEventListener('click', function () { loadReport(true); });
+    $('absence').addEventListener('click', function (e) {
+      var b = e.target.closest('.a-item');
+      if (b) openAbsence(judgedAll()[Number(b.dataset.abs)]);
+    });
     $('btn-check').addEventListener('click', function () {
       var held = items.find(function (i) { return i.status === 'held' && isMine(i); });
       if (held) askCode(held);
@@ -1103,11 +1269,12 @@
     if (!CFG) return fatal('الموقع غير مهيأ بعد: لم يُربط بقاعدة البيانات. أبلغ الأستاذ.');
     if (!window.indexedDB) return fatal('هذا المتصفح لا يسمح بحفظ البيانات. افتح الصفحة في Chrome أو Safari وأوقف وضع التصفح الخاص.');
     var qr = takeHashCode();
-    Promise.all([O.getMeta('phone'), O.getMeta('account'), O.allItems(), O.getMeta('login')]).then(function (v) {
+    Promise.all([O.getMeta('phone'), O.getMeta('account'), O.allItems(), O.getMeta('login'), O.getMeta('report')]).then(function (v) {
       phone = v[0] || '';
       items = v[2] || [];
       var saved = v[1];
-      var before = v[3]; // the sign-in of the version before the personal codes
+      var old = v[3]; // the sign-in of the version before the personal codes
+      report = v[4] || null;
       var waits = [O.setMeta('cfg', CFG)];
       if (!phone) {
         var copy = savedCopy(); // the browser dropped the database: this is still the same phone
@@ -1116,22 +1283,22 @@
         if (copy.phone) saved = copy.account;
         else checkedAt = Date.now(); // the server does not know this phone yet
       }
-      if (before) {
-        if (!saved && before.exam) saved = { state: 'out', why: 'NEW_WAY', exam: before.exam };
+      if (old) {
+        if (!saved && old.exam) saved = { state: 'out', why: 'NEW_WAY', exam: old.exam };
         waits.push(O.setMeta('login', null));
       }
       if (saved && saved !== v[1]) waits.push(O.setMeta('account', saved));
       useAccount(saved);
       items.forEach(function (i) {
-        var old = i.ph !== undefined;
-        if (old) { // saved by that version too
+        var was = i.ph !== undefined;
+        if (was) { // saved by that version too
           i.ex = i.ex && O.examKey(i.ex);
           delete i.ph;
         }
         // scans interrupted by closing the page are sent again
         var again = i.status === 'sending' || (i.status === 'held' && !i.need);
         if (again) i.status = 'queued';
-        if (old || again) waits.push(saveItem(i));
+        if (was || again) waits.push(saveItem(i));
       });
       return Promise.all(waits);
     }).then(function () {
@@ -1154,6 +1321,8 @@
     get items() { return items; },
     get phone() { return phone; },
     get account() { return account; },
+    get report() { return report; },
+    loadReport: loadReport,
     flushNow: flushNow,
     refresh: refresh,
     checkIn: function (text) { var qr = O.parseCode(text); return qr ? checkIn(qr) : null; },

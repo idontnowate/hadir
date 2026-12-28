@@ -262,6 +262,12 @@
     });
   }
 
+  /**
+   * What the registers of the student's teachers say: {ok, items: [{subject, teacher, section, held, present, late, excused, pending,
+   * absent, last, settings, dept, planned}]}. ok is false when nobody is signed in on this phone.
+   */
+  function fetchReport(cfg, phone) { return rpc(cfg, 'student_report', { p_dev: phone }, 15000); }
+
   // ---------------------------------------------------------------- scans
 
   /** Send a scan. `queued` = not sent at the moment of scanning (checked against the time the code was shown). */
@@ -450,6 +456,7 @@
     refused: refused,
     refreshAccount: refreshAccount,
     signOut: signOut,
+    fetchReport: fetchReport,
     waitLeft: waitLeft,
     submitScan: submitScan,
     needCode: needCode,
