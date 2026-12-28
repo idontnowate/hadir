@@ -27,6 +27,8 @@ export const SettingsView = {
       counts: { morning: 0, evening: 0 },
       set: picked(S.settings),
       cloudPw: '',
+      cloudWord: '',
+      askWord: false,
       linking: false,
       syncing: false,
       restore: null,
@@ -164,9 +166,12 @@ export const SettingsView = {
       if (!this.cloudPw) return;
       this.linking = true;
       try {
-        S.server = await call('account:linkCloud', { password: this.cloudPw });
-        this.cloudPw = '';
+        S.server = await call('account:linkCloud', { password: this.cloudPw, invite: this.cloudWord });
+        this.cloudPw = this.cloudWord = '';
+        this.askWord = false;
         toast('تم ربط حسابك بالموقع، وستُرسل بياناتك كلما توفر الإنترنت', 'ok', 5000);
+      } catch (e) {
+        if (e.code === 'INVITE') this.askWord = true;
       } finally {
         this.linking = false;
       }
@@ -376,7 +381,7 @@ export const SettingsView = {
             <h3 style="font-size:15.5px">الربط بحسابك على الموقع</h3>
             <p class="muted small" v-if="S.server.cloudLinked">حسابك مربوط بالموقع: كلما توفر الإنترنت على هذا الحاسوب تُرسل بياناتك إلى الموقع، وتصل إلى هنا تسجيلات الطلاب التي تمت عبره.</p>
             <p class="muted small" v-else>اربط حسابك لتصل بياناتك إلى الموقع كلما توفر الإنترنت، وتفتحها من أي جهاز. إذا لم يكن لك حساب هناك فسيُنشأ بالاسم وكلمة المرور نفسيهما.</p>
-            <form class="row" v-if="!S.server.cloudLinked" @submit.prevent="linkCloud"><input class="input" type="password" v-model="cloudPw" placeholder="كلمة مرور حسابك" aria-label="كلمة مرور حسابك" autocomplete="current-password" style="max-width:220px"><button class="btn primary" :disabled="linking || !cloudPw"><ic name="link"/> ربط</button></form>
+            <form class="row" v-if="!S.server.cloudLinked" @submit.prevent="linkCloud"><input class="input" type="password" v-model="cloudPw" placeholder="كلمة مرور حسابك" aria-label="كلمة مرور حسابك" autocomplete="current-password" style="max-width:220px"><input class="input" v-if="askWord" v-model="cloudWord" placeholder="كلمة التسجيل" aria-label="كلمة التسجيل" dir="auto" autocomplete="off" autocapitalize="none" style="max-width:220px"><button class="btn primary" :disabled="linking || !cloudPw"><ic name="link"/> ربط</button></form>
             <div v-else><button class="btn danger-ghost sm" @click="unlinkCloud"><ic name="unlink"/> إلغاء الربط</button></div>
           </template>
         </div>

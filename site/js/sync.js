@@ -6,7 +6,7 @@
 import { mergeDoc } from './core/model.js';
 import { sameData, clone } from './core/util.js';
 import { openDb, getAll, putMany, deleteDb } from './idb.js';
-import { isOffline } from './remote.js';
+import { isOffline, errorText } from './remote.js';
 
 export class Syncer {
   constructor({ td, accountId, onRemoteChange, onStatus, onAuthError }) {
@@ -109,8 +109,8 @@ export class Syncer {
       try {
         await this.push(r);
         if (pull) await this.pull(r);
-        r.status = 'ok';
-        r.error = null;
+        r.status = r.refused ? 'error' : 'ok';
+        r.error = r.refused || null;
         r.lastSync = Date.now();
         this.setMeta(`last:${id}`, r.lastSync);
       } catch (e) {
@@ -158,6 +158,7 @@ export class Syncer {
             // refused by the server (e.g. too large): do not retry it forever
             console.warn('push refused', b.doc.key, x.error);
             b.doc.rem[id] = { rev: b.doc.rem[id]?.rev || 0, ver: b.ver };
+            r.refused = errorText(x.error);
           }
           save.push(b.doc);
         });

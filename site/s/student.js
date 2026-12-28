@@ -688,7 +688,7 @@
       extra: '<p class="level">' + levelTag(d) + '</p>',
       details: [
         ['المحاضرات حتى الآن', x.held + (d.rules.planned ? ' من ' + d.rules.planned : '')],
-        ['الحضور', String((x.present || 0) + (x.late || 0)) + (x.late ? '، منها ' + x.late + ' متأخراً' : '')],
+        ['الحضور', String((x.present || 0) + (x.late || 0)) + (x.late ? '، ' + count(x.late, ['مرة واحدة', 'مرتان', 'مرات', 'مرة', 'مرة']) + ' منها متأخراً' : '')],
         ['غياب بلا عذر', String(x.absent || 0)],
         ['بانتظار قرار الأستاذ', x.pending ? String(x.pending) : ''],
         ['غياب بعذر', x.excused ? String(x.excused) : ''],

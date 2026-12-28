@@ -585,13 +585,18 @@ function codeSections(ids) {
 }
 
 // ------------------------------------------------------------------ RPC methods
-const PUBLIC = new Set(['auth:accounts', 'auth:register', 'auth:login', 'auth:recover', 'app:bootstrap', 'app:info', 'qr:make']);
+const PUBLIC = new Set(['auth:accounts', 'auth:invite', 'auth:register', 'auth:login', 'auth:recover', 'app:bootstrap', 'app:info', 'qr:make']);
 
 const METHODS = {
   // ---- auth
   'auth:accounts': () => {
     const last = lsGet(LS.last);
     return last ? [last] : [];
+  },
+  /** Does the administration of this server give accounts only to those who know its registration word? (a hall computer never does) */
+  'auth:invite': async () => {
+    const r = await (cloud || primary)?.rpc('time', {}, { timeout: 6000 }).catch(() => null);
+    return !!(r && r.invite);
   },
   'app:info': () => ({ mode: MODE, version: VERSION, configured: !!primary, cloudConfigured: !!cloud }),
   'auth:register': async (p) => {
@@ -601,13 +606,16 @@ const METHODS = {
     const evening = head ? 0 : toInt(p.eveningCount, 0, 0, 28);
     need(head || morning + evening > 0, 'BAD_INPUT', 'حدد عدد الشعب الصباحية أو المسائية');
     need(!head || cleanText(p.department, 90).length >= 2, 'BAD_DEPT', ERRORS.BAD_DEPT);
-    const r = await primary.rpc('register', { p_username: p.username, p_password: p.password, p_display_name: p.displayName, p_subject: head ? 'إدارة القسم' : p.subject });
+    const invite = p.invite ? { p_invite: p.invite } : {}; // a server that does not ask for it may be from before it existed
+    const r = await primary.rpc('register', { p_username: p.username, p_password: p.password, p_display_name: p.displayName, p_subject: head ? 'إدارة القسم' : p.subject, ...(MODE === 'local' ? {} : invite) });
     const tokens = { [primary.id]: r.token };
+    let cloudError = '';
     if (MODE === 'local' && p.alsoCloud) {
       const c = await tryCloud('register', {
-        p_username: r.account.username, p_password: p.password, p_display_name: r.account.displayName, p_subject: r.account.subject, p_id: r.account.id, p_code: r.account.code,
+        p_username: r.account.username, p_password: p.password, p_display_name: r.account.displayName, p_subject: r.account.subject, p_id: r.account.id, p_code: r.account.code, ...invite,
       });
       if (c && c.token) tokens.cloud = c.token;
+      else if (c) cloudError = isOffline(c.failed) ? 'لا يوجد اتصال بالإنترنت' : c.failed.message;
     }
     setSession({ account: r.account, tokens });
     await openAccount(r.account);
@@ -623,7 +631,7 @@ const METHODS = {
     } catch (e) {
       deptError = e.message;
     }
-    return { recoveryKey: r.recoveryKey, state: bootstrap(), cloudLinked: !!tokens.cloud, deptError };
+    return { recoveryKey: r.recoveryKey, state: bootstrap(), cloudError, deptError };
   },
   'auth:login': async (p) => {
     need(primary, 'NOT_CONFIGURED', ERRORS.NOT_CONFIGURED);
@@ -735,11 +743,13 @@ const METHODS = {
   'account:linkCloud': async (p) => {
     need(MODE === 'local' && cloud, 'BAD_INPUT', 'الموقع غير مربوط بقاعدة بيانات على الإنترنت');
     const a = account();
-    let c = await cloud.rpc('register', { p_username: a.username, p_password: p.password, p_display_name: a.displayName, p_subject: a.subject, p_id: a.id, p_code: a.code }).catch((e) => ({ failed: e }));
-    if (c.failed && (c.failed.code === 'EXISTS' || c.failed.code === 'USERNAME_TAKEN')) {
-      // already on the website (linked before, or created there first)
+    let c = await cloud.rpc('register', { p_username: a.username, p_password: p.password, p_display_name: a.displayName, p_subject: a.subject, p_id: a.id, p_code: a.code, ...(p.invite ? { p_invite: p.invite } : {}) }).catch((e) => ({ failed: e }));
+    if (c.failed && ['EXISTS', 'USERNAME_TAKEN', 'INVITE'].includes(c.failed.code)) {
+      // it may be on the website already (linked before, or created there first)
+      const first = c.failed;
       c = await cloud.rpc('login', { p_username: a.username, p_password: p.password }).catch((e) => ({ failed: e }));
       if (!c.failed && c.account.id !== a.id) throw new AppError('USERNAME_TAKEN', 'اسم المستخدم مستخدم على الموقع من حساب آخر. لا يمكن الربط بهذا الاسم');
+      if (c.failed && c.failed.code === 'BAD_LOGIN' && first.code === 'INVITE') throw first;
     }
     if (c.failed) throw c.failed;
     session.tokens.cloud = c.token;

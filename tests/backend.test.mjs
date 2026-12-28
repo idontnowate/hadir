@@ -1,12 +1,12 @@
 // نفس الاختبارات تُشغَّل على الخادمين: Supabase (عبر PostgREST) والخادم المحلي (server.py)
-//   BACKEND=supabase PGRST_URL=http://localhost:54330 node --test tests/backend.test.mjs
+//   BACKEND=supabase PGRST_URL=http://localhost:54330 PSQL="psql -d hadir" node --test tests/backend.test.mjs
 //   BACKEND=local node --test tests/backend.test.mjs
 //   BACKEND=local PUBLIC=1 node --test tests/backend.test.mjs      (خادم الجامعة: server.py --public)
 // الانتظار 15 دقيقة بعد تسجيل الخروج يُختصر إلى ثوانٍ: الخادم المحلي بالخيار --wait-minutes، وقاعدة الاختبار بهذا الأمر:
 //   create or replace function hadir__wait() returns interval language sql immutable as $$ select interval '3 seconds' $$;
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -17,8 +17,10 @@ import os from 'node:os';
 const BACKEND = process.env.BACKEND || 'local';
 const PUBLIC = !!process.env.PUBLIC;
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const PSQL = process.env.PSQL; // how to reach the database as its owner, for the functions of the administration
 let base;
 let proc;
+let dataDir;
 
 async function rpc(fn, params = {}, url, headers = PUBLIC ? address() : {}) {
   const u = url || (BACKEND === 'supabase' ? `${base}/rpc/hadir_${fn}` : `${base}/api/rpc/${fn}`);
@@ -33,7 +35,7 @@ test.before(async () => {
     base = process.env.PGRST_URL || 'http://localhost:54330';
     return;
   }
-  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'hadir-srv-'));
+  const data = dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hadir-srv-'));
   const port = 17000 + Math.floor(Math.random() * 2000);
   proc = spawn('python3', [path.join(ROOT, 'local', 'server.py'), '--port', String(port), '--data', data, '--no-browser', '--wait-minutes', '0.05', ...(PUBLIC ? ['--public'] : [])], { stdio: ['ignore', 'pipe', 'inherit'] });
   base = `http://127.0.0.1:${port}`;
@@ -47,10 +49,20 @@ test.after(() => { if (proc) proc.kill(); });
 
 const uniq = () => `t${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 
+/** The commands of the administration: SQL functions on Supabase, options of server.py on a server. */
+function manage(sql, ...args) {
+  if (BACKEND === 'supabase') return execFileSync(PSQL.split(' ')[0], [...PSQL.split(' ').slice(1), '-qAt', '-c', `select ${sql}`], { encoding: 'utf8' }).trim();
+  const r = spawnSync('python3', [path.join(ROOT, 'local', 'server.py'), '--data', dataDir, ...args], { encoding: 'utf8' });
+  assert.equal(r.stderr, '');
+  return r.stdout.trim();
+}
+
 test('register, login, profile, recovery and lockout', async () => {
   const user = uniq();
   assert.equal((await rpc('register', { p_username: 'a', p_password: 'secret12', p_display_name: 'د. علي', p_subject: 'رياضيات' })).error, 'BAD_USERNAME');
-  assert.equal((await rpc('register', { p_username: user, p_password: '123', p_display_name: 'د. علي', p_subject: 'رياضيات' })).error, 'WEAK_PASSWORD');
+  for (const easy of ['123', '123456', '٠١٢٣٤٥٦٧', '987654', 'aaaaaaa', 'QWERTY', 'Password1', 'abc123', user]) {
+    assert.equal((await rpc('register', { p_username: user, p_password: easy, p_display_name: 'د. علي', p_subject: 'رياضيات' })).error, 'WEAK_PASSWORD', easy);
+  }
   const reg = await rpc('register', { p_username: user.toUpperCase(), p_password: 'secret12', p_display_name: 'د.  علي', p_subject: 'رياضيات' });
   assert.ok(reg.token && reg.token.length === 64, JSON.stringify(reg));
   assert.equal(reg.account.username, user);
@@ -81,10 +93,72 @@ test('register, login, profile, recovery and lockout', async () => {
   assert.equal((await rpc('logout', { p_token: rc.token })).ok, true);
   assert.equal((await rpc('me', { p_token: rc.token })).error, 'AUTH');
 
-  for (let i = 0; i < 8; i++) await rpc('login', { p_username: user, p_password: 'bad-' + i });
-  const locked = await rpc('login', { p_username: user, p_password: 'another12' });
+  // wrong passwords close the account for the address they came from, and only sixty of them for everybody
+  const cafe = address();
+  for (let i = 0; i < 8; i++) assert.equal((await rpc('login', { p_username: user, p_password: 'bad-' + i }, undefined, cafe)).error, 'BAD_LOGIN');
+  const locked = await rpc('login', { p_username: user, p_password: 'another12' }, undefined, cafe);
   assert.equal(locked.error, 'LOCKED');
-  assert.ok(locked.retryAfter > 0);
+  assert.ok(locked.retryAfter > 500 && locked.retryAfter <= 600, `wait ${locked.retryAfter} s`);
+  assert.equal((await rpc('recover', { p_username: user, p_recovery_key: nk.recoveryKey, p_new_password: 'another34' }, undefined, cafe)).error, 'LOCKED', 'the key is not guessed there either');
+  if (BACKEND === 'local' && !PUBLIC) return; // everybody comes from this computer
+  const home = address();
+  for (let i = 0; i < 3; i++) {
+    for (let k = 0; k < 7; k++) await rpc('login', { p_username: user, p_password: 'typo-' + k }, undefined, home);
+    assert.ok((await rpc('login', { p_username: user, p_password: 'another12' }, undefined, home)).token, 'elsewhere the right password opens it, and starts the count again');
+  }
+  const many = (await Promise.all(Array.from({ length: 40 }, () => rpc('login', { p_username: user, p_password: 'guess' }, undefined, address())))).map((r) => r.error);
+  assert.ok(many.includes('BAD_LOGIN') && many.includes('LOCKED'), many.join(' '));
+  assert.equal((await rpc('login', { p_username: user, p_password: 'another12' }, undefined, address())).error, 'LOCKED');
+});
+
+test('the password typed again before an important change cannot be guessed', async () => {
+  const user = uniq();
+  const reg = await rpc('register', { p_username: user, p_password: 'secret12', p_display_name: 'أستاذ', p_subject: 'لغة' });
+  const said = [];
+  for (let i = 0; i < 21; i++) {
+    const [fn, params] = [['delete_account', { p_password: 'bad-' + i }], ['new_recovery', { p_password: 'bad-' + i }], ['change_password', { p_old: 'bad-' + i, p_new: 'newpass12' }]][i % 3];
+    said.push((await rpc(fn, { p_token: reg.token, ...params })).error);
+  }
+  assert.deepEqual([said.filter((e) => e === 'BAD_PASSWORD').length, said[20]], [20, 'RATE']);
+  assert.equal((await rpc('delete_account', { p_token: reg.token, p_password: 'secret12' })).error, 'RATE');
+  assert.ok((await rpc('me', { p_token: reg.token })).account, 'nothing changed');
+});
+
+test('the administration: only those who know the registration word make an account, and a new recovery key', { skip: BACKEND === 'supabase' ? !PSQL : !PUBLIC }, async () => {
+  const one = { p_password: 'secret12', p_display_name: 'أستاذ', p_subject: 'مادة' };
+  const register = (more) => rpc('register', { ...one, p_username: uniq(), ...more }, undefined, address());
+  const word = (w) => manage(`hadir__registration(${w == null ? 'null' : `'${w}'`})`, '--registration', w ?? '');
+  try {
+    assert.match(word('قسم'), /6 أحرف/, 'too short to be a secret');
+    assert.equal((await rpc('time')).invite, false);
+    assert.match(word('حاسوب المستنصرية ٢٠٢٦'), /إلا بهذه الكلمة/);
+    assert.equal((await rpc('time')).invite, true);
+    assert.equal((await register()).error, 'INVITE');
+    assert.equal((await register({ p_invite: 'حاسوب' })).error, 'INVITE');
+    const made = await register({ p_invite: ' حاسوب المستنصرية 2026' });
+    assert.ok(made.token, 'spaces and the kind of digits do not matter');
+    assert.ok(!JSON.stringify([await rpc('time'), made]).includes('حاسوب'), 'nobody is told the word');
+    assert.match(manage(`hadir__new_key('nobody-at-all')`, '--new-key', 'nobody-at-all'), /لا يوجد/);
+  } finally {
+    word(null);
+  }
+  const reg = await register();
+  assert.ok(reg.token, 'open again');
+  const key = manage(`hadir__new_key('${reg.account.username.toUpperCase()}')`, '--new-key', reg.account.username.toUpperCase()).match(/[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/)[0];
+  assert.equal((await rpc('recover', { p_username: reg.account.username, p_recovery_key: reg.recoveryKey, p_new_password: 'another12' })).error, 'BAD_RECOVERY');
+  assert.ok((await rpc('recover', { p_username: reg.account.username, p_recovery_key: key, p_new_password: 'another12' })).token);
+  if (BACKEND === 'local') assert.ok(manage('', '--accounts').includes(reg.account.username));
+});
+
+test('website only: the functions and tables of the administration are closed to visitors', { skip: BACKEND !== 'supabase' }, async () => {
+  for (const [fn, params] of [['registration', { p_word: null }], ['new_key', { p_username: 'ali' }], ['attempt', { p_account: crypto.randomUUID() }], ['retyped', { p_account: crypto.randomUUID(), p_password: 'x' }]]) {
+    const r = await fetch(`${base}/rpc/hadir__${fn}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) });
+    assert.ok([401, 403, 404].includes(r.status), `${fn}: ${r.status}`);
+  }
+  for (const table of ['config', 'accounts', 'rate', 'docs', 'seats']) {
+    const r = await fetch(`${base}/hadir_${table}?limit=1`);
+    assert.ok([401, 403, 404].includes(r.status), `${table}: ${r.status}`);
+  }
 });
 
 test('documents: push, conflicts and pull', async () => {
@@ -260,7 +334,7 @@ test('a student signs in with the exam number and the personal code', async () =
 
   // nobody else signs in on this phone meanwhile
   r = await a.login(`${n}2`, 'AB1234');
-  assert.deepEqual([r.error, r.name], ['PHONE_OTHER', 'أحمد علي حسين']);
+  assert.deepEqual([r.error, r.name], ['PHONE_OTHER', (await a.state()).name], 'told with the name this phone shows');
   const b = phoneOf(`phoneB-${n}`);
   assert.equal((await b.login(`${n}2`, 'AB1234')).ok, true, 'letters in either case');
   // the same number, not the same student
@@ -397,6 +471,10 @@ test('a student sees the attendance every teacher recorded', async () => {
   const b = r.items.find((i) => i.subject === 'فيزياء');
   assert.deepEqual([b.held, b.absent, b.settings], [1, 1, {}], 'the lecture before the student was added does not count');
   assert.ok(!/secret|1\.2\.3\.4|"dev"/.test(JSON.stringify(r)));
+  // a document of one teacher that another program wrote badly does not hide the other subjects
+  await y.push([{ key: 'ses:ses1', data: { id: 'ses1', sectionId: 'sec1', status: 'closed', startedAt: 'yesterday', records: [] } }]);
+  assert.deepEqual((await report()).items.map((i) => i.subject), ['رياضيات']);
+  await y.push([ses('ses1', 'sec1', 1, {})]);
   // a new code ends the sign-in, and with it the report
   await x.put({ ahmad: { name: 'أحمد علي', no: `${n}1`, code: '919191' } });
   assert.deepEqual((await report()).items.map((i) => i.subject), ['فيزياء']);
@@ -529,7 +607,7 @@ test('guessing codes is limited', async () => {
 test('website only: pages from before the personal codes keep working until they are updated', { skip: BACKEND !== 'supabase' }, async () => {
   const n = digits();
   const x = await teacher('رياضيات');
-  await x.put({ s: { name: 'أحمد علي حسين', no: `${n}1`, phone: '07701110001', code: '482913' }, f: { name: 'زينب كريم', no: `${n}2` } });
+  await x.put({ s: { name: 'أحمد علي حسين', no: `${n}1`, phone: '07701110001' }, f: { name: 'زينب كريم', no: `${n}2` }, m: { name: 'محمد جاسم', no: `${n}3`, phone: '07701110003', code: '482913' } });
   const dev = `phoneO-${n}`;
   const login = (no, phone) => rpc('student_login', { p_exam: no, p_phone: phone, p_dev: dev }, undefined, address());
   const r = await login(`${n}1`, '+964 770 111 0001');
@@ -537,6 +615,9 @@ test('website only: pages from before the personal codes keep working until they
   assert.equal((await login(`${n}1`, '07709999999')).error, 'BAD_PHONE');
   assert.equal((await login(`${n}2`, '07709999999')).phoneListed, false);
   assert.equal((await rpc('student_state', { p_dev: dev })).ok, false, 'the phone number opens no account');
+  const coded = [await login(`${n}3`, '07701110003'), await login(`${n}3`, '')];
+  assert.deepEqual(coded.map((c) => c.error), ['OLD_PAGE', 'OLD_PAGE'], 'a student who has a code is not named to somebody who only has the numbers');
+  assert.ok(!JSON.stringify(coded).includes('محمد'));
   // their scans reach the teacher's page as they are
   assert.ok((await rpc('submit', { p_code: x.code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 1, tok: 'x', dev, ex: `${n}1`, ph: '7701110001', auth: { ex: 'x' } }, p_device: dev })).id);
   const [body] = await x.inbox();
@@ -584,14 +665,16 @@ test('the server of a university: open to teachers everywhere, limits per addres
   assert.ok((await rpc('register', { ...one, p_username: `${user}-y` })).token, 'other addresses are not affected');
   // many guesses at the same moment count too, and nobody waits for them
   const began = Date.now();
-  const guesses = Promise.all(Array.from({ length: 24 }, (_, i) => rpc('login', { p_username: user, p_password: `wrong-${i}` })));
+  const guesses = Promise.all(Array.from({ length: 24 }, (_, i) => rpc('login', { p_username: user, p_password: `wrong-${i}` }, undefined, at)));
   await rpc('time');
   const waited = Date.now() - began;
   const said = (await guesses).map((r) => r.error);
   assert.equal(said.filter((x) => x === 'BAD_LOGIN').length, 8);
   assert.equal(said.filter((x) => x === 'LOCKED').length, 16);
   assert.ok(waited < 400, `waited ${waited} ms`);
-  assert.equal((await rpc('login', { p_username: user, p_password: 'secret12' })).error, 'LOCKED');
+  assert.equal((await rpc('login', { p_username: user, p_password: 'secret12' }, undefined, at)).error, 'LOCKED');
+  assert.ok((await rpc('login', { p_username: user, p_password: 'secret12' })).token, 'the teacher signs in from elsewhere');
+  for (const odd of ['/%00', '/assets/%0alogo.svg', '/s/..%2f..%2fserver.py', '/%2e%2e/server.py']) assert.equal((await fetch(base + odd)).status, 404, odd);
   assert.equal((await rpc('adopt', { p_account: { id: 'b3b3b3b3-1111-4222-8333-444455556666', username: `${user}-z`, displayName: 'من الموقع', subject: 'رسم', code: 'Qw3rTy7u' }, p_password: 'cloudpass1' })).error, 'LOCAL_ONLY');
   assert.deepEqual(Object.keys(await (await fetch(`${base}/api/info`)).json()).sort(), ['app', 'now', 'version']);
   assert.equal(await (await fetch(`${base}/config.js`)).text(), 'self.HADIR_CONFIG = { server: true };\n', 'the pages never talk to Supabase');

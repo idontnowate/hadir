@@ -2,9 +2,20 @@
  * القسم: حضور مواد كل الأساتذة في مكان واحد، والطلبة عبر موادهم، والقوائم الرسمية.
  * يستعمل نفس حسابات صفحة الأستاذ (TeacherData) لكل أستاذ، فلا يختلف رقم عند القسم عنه عند الأستاذ.
  */
-import { TeacherData, LEVELS, cleanCode } from './model.js';
+import { TeacherData, LEVELS, cleanCode, docKind } from './model.js';
 import { examKey, normalizeName, phoneKey } from './arabic.js';
 import { randomCode, randomId, cleanText, sectionLabel, AppError, SECTION_LETTERS } from './util.js';
+
+/** A document of somebody else, with the kind of value the pages expect in every field they show. */
+function tidy(key, x) {
+  const text = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v) : '');
+  const time = (v) => (Number.isFinite(v) && Math.abs(v) < 8.64e15 ? v : 0);
+  const kind = docKind(key);
+  if (kind === 'sec') return { ...x, name: text(x.name), stage: text(x.stage), shift: x.shift === 'evening' ? 'evening' : 'morning' };
+  if (kind === 'stu') return { ...x, name: text(x.name) || '—', studentNo: text(x.studentNo), phone: text(x.phone) };
+  if (kind === 'ses') return { ...x, startedAt: time(x.startedAt), endedAt: time(x.endedAt) || null };
+  return x;
+}
 
 const emptyLevels = () => ({ none: 0, ok: 0, notice: 0, first: 0, final: 0, fail: 0 });
 const pct = (part, all) => (all ? Math.round((part * 1000) / all) / 10 : null);
@@ -64,7 +75,8 @@ export class DeptData {
         this.teachers.set(d.acc, t = { td: new TeacherData({ clock: this.clock }), view: null });
         t.td.deptRules = this.rules;
       }
-      t.td.applyDoc(d.key, d.data);
+      // a document some other program wrote badly must not close the page of the whole department
+      try { t.td.applyDoc(d.key, tidy(d.key, d.data)); } catch (e) { console.warn('document', d.acc, d.key, e); }
       t.view = null;
     }
   }

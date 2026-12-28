@@ -11,6 +11,9 @@
           --allow-remote-teacher   (السماح بفتح صفحة الأستاذ من جهاز آخر في الشبكة)
           --public                 (خادم الجامعة: للأساتذة والطلاب من أي مكان، بدلاً من Supabase)
           --backup <ملف>           (نسخة كاملة من البيانات، والخادم يعمل)
+          --accounts               (قائمة الحسابات)
+          --registration <كلمة>    (لا يُنشأ حساب أستاذ إلا بهذه الكلمة، و"" تفتح التسجيل للجميع)
+          --new-key <مستخدم>       (مفتاح استرداد جديد لأستاذ نسي كلمة المرور وأضاع مفتاحه)
           --wait-minutes 15        (مدة منع الدخول بعد أن يسجّل الطالب خروجه)
 
 البيانات تُحفظ في ملف data/hadir.db بجانب هذا الملف.
@@ -104,26 +107,45 @@ def exam_key(v):
     return EXAM_SEP_RE.sub('', str(v or '').translate(DIGITS)).lower()
 
 
+EASY = {'123123', '112233', '121212', '123321', '102030', '100200', 'abc123', '123abc', 'a123456', '123456a', 'abcdef', 'abcd1234', 'qwerty', 'qwerty123',
+        'password', 'password1', 'passw0rd', 'admin1', 'admin123', 'iraq123', 'iloveyou'}
+
+
+def easy_password(p):
+    """The first ones somebody would try (the same rule as hadir__check_password in supabase/hadir.sql)."""
+    k = p.translate(DIGITS).lower()
+    return len(set(k)) == 1 or k in '01234567890123456789' or k in '98765432109876543210' or k in EASY
+
+
 class Limiter:
     """Counts attempts per bucket in a time window (in memory: a restart forgets them)."""
 
     def __init__(self):
-        self.b = {}
+        self.b = {}  # bucket -> (end of its window, attempts)
+        self.room = 20000
 
-    def full(self, bucket, limit, window_ms):
-        start, hits = self.b.get(bucket, (0, 0))
-        return start > now_ms() - window_ms and hits >= limit
+    def full(self, bucket, limit):
+        end, hits = self.b.get(bucket, (0, 0))
+        return end > now_ms() and hits >= limit
+
+    def left(self, bucket, limit):
+        """Seconds until a bucket that is over its limit has room again; 0 when it has."""
+        end, hits = self.b.get(bucket, (0, 0))
+        return max(0, math.ceil((end - now_ms()) / 1000)) if hits > limit else 0
+
+    def forget(self, bucket):
+        self.b.pop(bucket, None)
 
     def hit(self, bucket, limit, window_ms):
         t = now_ms()
-        start, hits = self.b.get(bucket, (0, 0))
-        if start <= t - window_ms:
-            start, hits = t, 0
-        hits += 1
-        self.b[bucket] = (start, hits)
-        if len(self.b) > 20000:
-            self.b = {k: v for k, v in self.b.items() if v[0] > t - 86400000}
-        return hits <= limit
+        end, hits = self.b.get(bucket, (0, 0))
+        if end <= t:
+            end, hits = t + window_ms, 0
+        self.b[bucket] = (end, hits + 1)
+        if len(self.b) > self.room:
+            self.b = {k: v for k, v in self.b.items() if v[0] > t}
+            self.room = max(20000, 2 * len(self.b))
+        return hits < limit
 
 
 def clean(text, max_len):
@@ -242,6 +264,7 @@ class Api:
         self.wait_ms = wait_ms  # after signing out (hadir__wait in hadir.sql)
         self.limits = Limiter()
         self._roster = (None, {})
+        self.used = {}  # characters of the documents of an account, counted when it first saves something
 
     # -- helpers
     def auth(self, token):
@@ -262,8 +285,8 @@ class Api:
     def get_account(self, account_id):
         return self.s.one('select * from accounts where id = ?', (account_id,))
 
-    def check_password(self, p):
-        if not isinstance(p, str) or len(p) < 6:
+    def check_password(self, p, old=False):
+        if not isinstance(p, str) or len(p) < 6 or (not old and easy_password(p)):
             raise ApiError('WEAK_PASSWORD')
         if len(p) > 200:
             raise ApiError('BAD_INPUT')
@@ -293,13 +316,26 @@ class Api:
         finally:
             self.s.lock.acquire()
 
-    def attempt(self, a):
-        """Counted before the password is checked, so that many at the same moment count too. The eighth wrong one in a row
-        closes the account for ten minutes; a right one starts the count again."""
-        if a['locked_until'] and a['locked_until'] > now_ms():
-            raise ApiError('LOCKED', retryAfter=int((a['locked_until'] - now_ms()) / 1000) + 1)
-        self.s.run('update accounts set locked_until = case when failed >= 7 then ? else null end, failed = case when failed >= 7 then 0 else failed + 1 end where id = ?',
-                   (now_ms() + 600000, a['id']))
+    def attempt(self, a, ip):
+        """One more try to open an account, counted before the password is checked, so that many at the same moment count too.
+        Eight wrong ones from one address close the account for that address, for ten minutes: a student who knows the name
+        cannot shut the teacher out from elsewhere. Sixty from everywhere close it for everybody."""
+        here, lim = ('pw:%s:%s' % (a['id'], ip), 8, 600000), self.limits
+        every = ('pw:%s' % a['id'], 60, 600000)
+        if not lim.hit(*here) or not lim.hit(*every):
+            raise ApiError('LOCKED', retryAfter=max(lim.left(*here[:2]), lim.left(*every[:2]), 1))
+
+    def retyped(self, a, password):
+        """The password typed again before an important change."""
+        if not self.limits.hit('again:' + a['id'], 20, 600000):
+            raise ApiError('RATE')
+        if not self.unlocked(check_secret, password or '', a['pw']):
+            raise ApiError('BAD_PASSWORD')
+
+    def invite(self):
+        """What a teacher has to know to make an account on the server of a university (--registration); '' when everybody can."""
+        row = self.s.one("select v from meta where k = 'registration'") if self.public else None
+        return exam_key(row['v']) if row else ''
 
     def limit(self, *buckets):
         for bucket, limit, window_ms in buckets if self.public else ():
@@ -308,15 +344,19 @@ class Api:
 
     # -- public
     def fn_time(self, p, ctx):
-        return {'now': now_ms(), 'app': 'hadir', 'schema': 4}
+        return {'now': now_ms(), 'app': 'hadir', 'schema': 4, 'invite': bool(self.invite())}
 
     def fn_register(self, p, ctx):
         user = str(p.get('p_username') or '').strip().lower()
         if not USERNAME_RE.match(user):
             raise ApiError('BAD_USERNAME')
         self.check_password(p.get('p_password'))
+        if p['p_password'].lower() == user:
+            raise ApiError('WEAK_PASSWORD')
         name, subject = self.check_profile(p.get('p_display_name'), p.get('p_subject'))
         self.limit(('reg:' + ctx['ip'], 100, 3600000), ('reg:all', 1000, 3600000))
+        if self.invite() and exam_key(p.get('p_invite')) != self.invite():
+            raise ApiError('INVITE')
         if self.s.one('select 1 from accounts where username = ?', (user,)):
             raise ApiError('USERNAME_TAKEN')
         acc_id = p.get('p_id') or str(uuid.uuid4())
@@ -344,7 +384,7 @@ class Api:
         user = str(src.get('username') or '').strip().lower()
         if not isinstance(acc_id, str) or not UUID_RE.match(acc_id) or not USERNAME_RE.match(user):
             raise ApiError('BAD_INPUT')
-        self.check_password(p.get('p_password'))
+        self.check_password(p.get('p_password'), old=True)
         name, subject = self.check_profile(src.get('displayName'), src.get('subject'))
         other = self.s.one('select id from accounts where username = ? and id <> ?', (user, acc_id))
         if other:
@@ -353,7 +393,7 @@ class Api:
         cur = self.get_account(acc_id)
         if cur:
             code = cur['code'] if src.get('code') == cur['code'] else self.free_code(src.get('code'))
-            self.s.run('update accounts set username = ?, display_name = ?, subject = ?, code = ?, pw = ?, failed = 0, locked_until = null, updated_at = ? where id = ?',
+            self.s.run('update accounts set username = ?, display_name = ?, subject = ?, code = ?, pw = ?, updated_at = ? where id = ?',
                        (user, name, subject, code, hash_secret(p['p_password']), t, acc_id))
         else:
             self.s.run('insert into accounts (id, username, display_name, subject, code, pw, rec, created_at, updated_at) values (?,?,?,?,?,?,?,?,?)',
@@ -366,10 +406,10 @@ class Api:
         user = str(p.get('p_username') or '').strip().lower()
         a = self.s.one('select * from accounts where username = ?', (user,))
         if a:
-            self.attempt(a)
+            self.attempt(a, ctx['ip'])
         if not self.unlocked(check_secret, p.get('p_password') or '', a['pw'] if a else 'bad'):
             raise ApiError('BAD_LOGIN')
-        self.s.run('update accounts set failed = 0, locked_until = null where id = ?', (a['id'],))
+        self.limits.forget('pw:%s:%s' % (a['id'], ctx['ip']))
         return {'token': self.new_token(a['id']), 'account': account_json(a), 'now': now_ms()}
 
     def fn_recover(self, p, ctx):
@@ -378,12 +418,13 @@ class Api:
         user = str(p.get('p_username') or '').strip().lower()
         a = self.s.one('select * from accounts where username = ?', (user,))
         if a:
-            self.attempt(a)
+            self.attempt(a, ctx['ip'])
         if not self.unlocked(check_secret, norm_key(p.get('p_recovery_key')), (a['rec'] if a else '') or 'bad'):
             raise ApiError('BAD_RECOVERY')
         pw = self.unlocked(hash_secret, p['p_new_password'])
-        self.s.run('update accounts set pw = ?, failed = 0, locked_until = null, updated_at = ? where id = ?', (pw, now_ms(), a['id']))
+        self.s.run('update accounts set pw = ?, updated_at = ? where id = ?', (pw, now_ms(), a['id']))
         self.s.run('delete from logins where account_id = ?', (a['id'],))
+        self.limits.forget('pw:%s:%s' % (a['id'], ctx['ip']))
         return {'token': self.new_token(a['id']), 'account': account_json(a), 'now': now_ms()}
 
     def fn_logout(self, p, ctx):
@@ -404,9 +445,7 @@ class Api:
     def fn_change_password(self, p, ctx):
         acc = self.auth(p.get('p_token'))
         self.check_password(p.get('p_new'))
-        a = self.get_account(acc)
-        if not self.unlocked(check_secret, p.get('p_old') or '', a['pw']):
-            raise ApiError('BAD_PASSWORD')
+        self.retyped(self.get_account(acc), p.get('p_old'))
         pw = self.unlocked(hash_secret, p['p_new'])
         self.s.run('update accounts set pw = ?, updated_at = ? where id = ?', (pw, now_ms(), acc))
         self.s.run('delete from logins where account_id = ? and token_hash <> ?', (acc, sha(p['p_token'])))
@@ -414,9 +453,7 @@ class Api:
 
     def fn_new_recovery(self, p, ctx):
         acc = self.auth(p.get('p_token'))
-        a = self.get_account(acc)
-        if not self.unlocked(check_secret, p.get('p_password') or '', a['pw']):
-            raise ApiError('BAD_PASSWORD')
+        self.retyped(self.get_account(acc), p.get('p_password'))
         key = new_recovery()
         rec = self.unlocked(hash_secret, norm_key(key))
         self.s.run('update accounts set rec = ?, updated_at = ? where id = ?', (rec, now_ms(), acc))
@@ -424,9 +461,7 @@ class Api:
 
     def fn_delete_account(self, p, ctx):
         acc = self.auth(p.get('p_token'))
-        a = self.get_account(acc)
-        if not self.unlocked(check_secret, p.get('p_password') or '', a['pw']):
-            raise ApiError('BAD_PASSWORD')
+        self.retyped(self.get_account(acc), p.get('p_password'))
         if self.only_head(acc):
             dept = self.member(acc)['dept_id']
             if self.s.one("select 1 from members where dept_id = ? and account_id <> ? and role <> 'pending'", (dept, acc)):
@@ -435,6 +470,7 @@ class Api:
         for table in ('logins', 'docs', 'scans', 'seats', 'members'):
             self.s.run('delete from %s where account_id = ?' % table, (acc,))
         self.s.run('delete from accounts where id = ?', (acc,))
+        self.used.pop(acc, None)
         return {'ok': True}
 
     def fn_pull(self, p, ctx):
@@ -450,6 +486,9 @@ class Api:
         if not isinstance(docs, list) or len(docs) > 200:
             raise ApiError('BAD_INPUT')
         out = []
+        if acc not in self.used:
+            self.used[acc] = self.s.one('select coalesce(sum(length(data)), 0) n from docs where account_id = ?', (acc,))['n']
+        used = self.used[acc]
         self.s.run('begin immediate')
         try:
             for d in docs:
@@ -462,6 +501,11 @@ class Api:
                 base = int(d.get('base') or 0)
                 cur = self.s.one('select data, rev, deleted from docs where account_id = ? and key = ?', (acc, key))
                 if (cur is None and base == 0) or (cur is not None and cur['rev'] == base):
+                    more = len(text) - (len(cur['data']) if cur else 0)
+                    if self.public and more > 0 and used + more > 32 << 20 and not d.get('deleted'):
+                        out.append({'key': key, 'error': 'STORAGE'})  # many years of lectures fit: this is not a teacher's use
+                        continue
+                    used += more
                     rev = self.s.next_rev()
                     self.s.run('insert into docs (account_id, key, data, rev, deleted, updated_at) values (?,?,?,?,?,?) '
                                'on conflict(account_id, key) do update set data = excluded.data, rev = excluded.rev, deleted = excluded.deleted, updated_at = excluded.updated_at',
@@ -474,6 +518,7 @@ class Api:
         except Exception:
             self.s.run('rollback')
             raise
+        self.used[acc] = used
         return {'results': out, 'now': now_ms()}
 
     def fn_submit(self, p, ctx):
@@ -489,6 +534,8 @@ class Api:
             raise ApiError('UNKNOWN')
         if 'v' in body:
             device = sha(device)  # the secret id of the phone is not kept
+        else:
+            self.limit(('old:' + a['id'], 3000, 3600000))
         t = now_ms()
         if self.s.one('select count(*) n from scans where account_id = ? and device = ? and received_at > ?', (a['id'], device, t - 60000))['n'] >= 20:
             raise ApiError('RATE')
@@ -576,7 +623,7 @@ class Api:
         """{ok, name, exam, since} when a student is signed in on the phone, or {ok: False, wait}: the seconds left until
         somebody can sign in on it."""
         t, wait = now_ms(), 0
-        for r in self.s.all('select * from seats where phone = ? and (closed_at is null or closed_at > ?) order by closed_at is not null, since desc',
+        for r in self.s.all('select * from seats where phone = ? and (closed_at is null or closed_at > ?) order by closed_at is not null, since desc, account_id',
                             (phone, t - self.wait_ms)):
             e = self.student(r)
             if e and r['closed_at'] is None:
@@ -604,7 +651,7 @@ class Api:
             if not a:
                 raise ApiError('UNKNOWN')
             listed = [e for e in listed if e['acc'] == a['id']]
-        if lim.full('bad:' + ip, 200, 600000) or lim.full('ex:' + ex, 10, 900000) or not lim.hit('ip:' + ip, 3000, 600000):
+        if lim.full('bad:' + ip, 200) or lim.full('ex:' + ex, 10) or not lim.hit('ip:' + ip, 3000, 600000):
             raise ApiError('RATE')
         state = self.phone_state(phone)
         if state.get('wait'):
@@ -620,7 +667,7 @@ class Api:
         # another student is signed in on this phone (two students of one teacher can have the same number, never the same code)
         for r in self.s.all('select * from seats where phone = ? and closed_at is null', (phone,)):
             if (r['ex'] != ex or (r['account_id'] in lists and r['code'] != code)) and self.student(r):
-                raise ApiError('PHONE_OTHER', name=self.student(r)['name'])
+                raise ApiError('PHONE_OTHER', name=state.get('name') or self.student(r)['name'])
         error, wait = None, 0
         for acc in lists:
             r = self.s.one('select * from seats where account_id = ? and ex = ? and code = ?', (acc, ex, code))
@@ -680,30 +727,37 @@ class Api:
             raise ApiError('RATE')
         items = []
         for seat in self.s.all('select * from seats where phone = ? and closed_at is null order by since, account_id limit 40', (phone,)):
-            acc = seat['account_id']
-            a, m, by_section = self.get_account(acc), self.member(acc), {}
-            dept = json.loads(self.s.one('select info from depts where id = ?', (m['dept_id'],))['info']).get('rules') if m and m['role'] != 'pending' else None
-            for r in self.s.all("select data from docs where account_id = ? and key like 'ses:%' and deleted = 0", (acc,)):
-                ses = json.loads(r['data'])
-                if ses.get('status') == 'closed':
-                    by_section.setdefault(ses.get('sectionId'), []).append(ses)
-            for r in self.s.all("select data from docs where account_id = ? and key like 'stu:%' and deleted = 0", (acc,)):
-                st = json.loads(r['data'])
-                if exam_key(st.get('studentNo')) != seat['ex'] or exam_key(st.get('code')) != seat['code']:
-                    continue
-                row = self.s.one('select data from docs where account_id = ? and key = ? and deleted = 0', (acc, 'sec:%s' % st.get('sectionId')))
-                if not row:
-                    continue
-                sec = json.loads(row['data'])
-                # a student added after a lecture is not counted absent for it
-                marks = [{'at': ses['startedAt'], 'sid': ses.get('id'), 'status': ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'}
-                         for ses in by_section.get(st.get('sectionId'), []) if (st.get('createdAt') or 0) <= (ses.get('endedAt') or ses['startedAt'])]
-                marks.sort(key=lambda x: -x['at'])
-                item = {k: sum(1 for x in marks if x['status'] == k) for k in ('present', 'late', 'excused', 'pending', 'absent')}
-                item.update(held=len(marks), last=marks[:40], id=st.get('id'), acct=a['code'], subject=a['subject'], teacher=a['display_name'], section=sec.get('name'),
-                            shift=sec.get('shift'), stage=sec.get('stage'), settings=self.rules(acc), dept=dept, planned=sec.get('planned'))
-                items.append(item)
+            try:
+                items += self.seat_report(seat)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass  # a document of this teacher is broken: the other subjects are still shown
         return dict(state, items=items, now=now_ms())
+
+    def seat_report(self, seat):
+        acc, items = seat['account_id'], []
+        a, m, by_section = self.get_account(acc), self.member(acc), {}
+        dept = json.loads(self.s.one('select info from depts where id = ?', (m['dept_id'],))['info']).get('rules') if m and m['role'] != 'pending' else None
+        for r in self.s.all("select data from docs where account_id = ? and key like 'ses:%' and deleted = 0", (acc,)):
+            ses = json.loads(r['data'])
+            if ses.get('status') == 'closed':
+                by_section.setdefault(ses.get('sectionId'), []).append(ses)
+        for r in self.s.all("select data from docs where account_id = ? and key like 'stu:%' and deleted = 0", (acc,)):
+            st = json.loads(r['data'])
+            if exam_key(st.get('studentNo')) != seat['ex'] or exam_key(st.get('code')) != seat['code']:
+                continue
+            row = self.s.one('select data from docs where account_id = ? and key = ? and deleted = 0', (acc, 'sec:%s' % st.get('sectionId')))
+            if not row:
+                continue
+            sec = json.loads(row['data'])
+            # a student added after a lecture is not counted absent for it
+            marks = [{'at': ses['startedAt'], 'sid': ses.get('id'), 'status': ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'}
+                     for ses in by_section.get(st.get('sectionId'), []) if (st.get('createdAt') or 0) <= (ses.get('endedAt') or ses['startedAt'])]
+            marks.sort(key=lambda x: -x['at'])
+            item = {k: sum(1 for x in marks if x['status'] == k) for k in ('present', 'late', 'excused', 'pending', 'absent')}
+            item.update(held=len(marks), last=marks[:40], id=st.get('id'), acct=a['code'], subject=a['subject'], teacher=a['display_name'], section=sec.get('name'),
+                        shift=sec.get('shift'), stage=sec.get('stage'), settings=self.rules(acc), dept=dept, planned=sec.get('planned'))
+            items.append(item)
+        return items
 
     # -- departments (the same rules as "departments" in supabase/hadir.sql)
     def member(self, account_id):
@@ -818,8 +872,7 @@ class Api:
     def fn_dept_delete(self, p, ctx):
         acc = self.auth(p.get('p_token'))
         dept = self.headed(acc)
-        if not self.unlocked(check_secret, p.get('p_password') or '', self.get_account(acc)['pw']):
-            raise ApiError('BAD_PASSWORD')
+        self.retyped(self.get_account(acc), p.get('p_password'))
         self.drop_dept(dept)
         return {'ok': True}
 
@@ -956,6 +1009,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
+        if not path.isprintable():
+            return self.send(404, 'not found', TYPES['.txt'])
         if path == '/api/info':
             if self.server.api.public:
                 return self.send_json({'app': 'hadir', 'version': VERSION, 'now': now_ms()})
@@ -1077,7 +1132,43 @@ def backup(path, to):
     dst.close()
     src.close()
     os.replace(part, to)
-    print('حُفظت النسخة في %s: %d حساباً و%d محاضرة' % (os.path.abspath(to), n[0], n[1]))
+    print('حُفظت النسخة في %s (الحسابات: %d، المحاضرات: %d)' % (os.path.abspath(to), n[0], n[1]))
+    return 0
+
+
+def manage(path, args):
+    """For the administration of a university's server, also while it is working."""
+    if not os.path.isfile(path):
+        print('لا توجد بيانات في: %s' % os.path.abspath(path))
+        return 4
+    s = Store(path)
+    if args.accounts:
+        rows = s.all('''select a.*, m.role, d.info, (select max(last_used) from logins where account_id = a.id) used,
+                          (select count(*) from docs where account_id = a.id and key like 'ses:%' and deleted = 0) n
+                        from accounts a left join members m on m.account_id = a.id left join depts d on d.id = m.dept_id order by a.created_at''')
+        day = lambda ms: time.strftime('%Y-%m-%d', time.localtime(ms / 1000)) if ms else '-'
+        for r in rows:
+            dept = json.loads(r['info']).get('department') if r['info'] else '-'
+            print('%s | %s | %s | %s%s | أُنشئ %s | آخر استعمال %s | %d محاضرة' % (
+                r['username'], r['display_name'], r['subject'], dept, {'head': ' (رئيس)', 'pending': ' (بانتظار القبول)'}.get(r['role'], ''), day(r['created_at']), day(r['used']), r['n']))
+        print('عدد الحسابات: %d' % len(rows))
+    elif args.new_key is not None:
+        key = new_recovery()
+        done = s.run('update accounts set rec = ?, updated_at = ? where username = ?', (hash_secret(norm_key(key)), now_ms(), args.new_key.strip().lower())).rowcount
+        if not done:
+            print('لا يوجد حساب بهذا الاسم')
+            return 5
+        print('مفتاح الاسترداد الجديد: %s\nيفتح الأستاذ «نسيت كلمة المرور؟» ويكتبه مع كلمة مرور جديدة.' % key)
+    elif not exam_key(args.registration):
+        s.run("delete from meta where k = 'registration'")
+        print('التسجيل مفتوح للجميع')
+    elif len(exam_key(args.registration)) < 6:
+        print('اختر كلمة من 6 أحرف على الأقل')
+        return 5
+    else:
+        s.run("insert into meta (k, v) values ('registration', ?) on conflict(k) do update set v = excluded.v", (args.registration.strip(),))
+        print('لا يُنشأ حساب جديد إلا بهذه الكلمة: %s' % args.registration.strip())
+    s.db.close()
     return 0
 
 
@@ -1091,12 +1182,17 @@ def main():
     ap.add_argument('--allow-remote-teacher', action='store_true')
     ap.add_argument('--public', action='store_true')
     ap.add_argument('--backup', metavar='FILE')
+    ap.add_argument('--accounts', action='store_true')
+    ap.add_argument('--registration', metavar='WORD')
+    ap.add_argument('--new-key', metavar='USERNAME')
     ap.add_argument('--wait-minutes', type=float, default=15, help=argparse.SUPPRESS)  # for the tests: the pages tell students 15
     ap.add_argument('--verbose', action='store_true')
     args = ap.parse_args()
 
     if args.backup:
         return backup(os.path.join(args.data, 'hadir.db'), args.backup)
+    if args.accounts or args.registration is not None or args.new_key is not None:
+        return manage(os.path.join(args.data, 'hadir.db'), args)
     site = find_site(args.site)
     if not site:
         print('لم يتم العثور على مجلد الموقع (site). ضع server.py بجانب مجلد site ثم أعد التشغيل.')

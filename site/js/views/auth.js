@@ -10,11 +10,12 @@ export const AuthView = {
       busy: false,
       error: '',
       accounts: [],
-      f: { kind: 'teacher', username: '', password: '', password2: '', displayName: '', subject: '', morning: 2, evening: 2, joinCode: '', department: '', college: '', university: '', recoveryKey: '', newPassword: '', alsoCloud: true },
+      f: { kind: 'teacher', username: '', password: '', password2: '', displayName: '', subject: '', morning: 2, evening: 2, joinCode: '', invite: '', department: '', college: '', university: '', recoveryKey: '', newPassword: '', alsoCloud: true },
       key: '',
       keyState: null,
       copied: false,
       info: { mode: api.mode, cloudConfigured: false },
+      invite: false,
       notes: [],
       qr: '',
     };
@@ -31,6 +32,7 @@ export const AuthView = {
   beforeUnmount() { clearInterval(this.timer); },
   computed: {
     head() { return this.f.kind === 'dept'; },
+    askInvite() { return this.invite && (this.info.mode === 'cloud' || this.f.alsoCloud); },
   },
   methods: {
     /** The next code of the picture: it only opens this page, with a different ending each time. */
@@ -40,7 +42,11 @@ export const AuthView = {
       const bar = this.$refs.bar;
       if (bar && bar.animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) bar.animate([{ width: '100%' }, { width: '0%' }], { duration: EVERY });
     },
-    switchMode(m) { this.mode = m; this.error = ''; },
+    switchMode(m) {
+      this.mode = m;
+      this.error = '';
+      if (m === 'register') api.call('auth:invite').then((yes) => { this.invite = yes; }).catch(() => {});
+    },
     enter(state) { applyState(state); startHere(); },
     async submit() {
       this.error = '';
@@ -54,13 +60,13 @@ export const AuthView = {
           if (!this.head && f.morning + f.evening === 0) throw new Error('حدد عدد الشعب الصباحية أو المسائية');
           const r = await api.call('auth:register', {
             kind: f.kind, displayName: f.displayName, subject: f.subject, username: f.username, password: f.password,
-            morningCount: f.morning, eveningCount: f.evening, alsoCloud: f.alsoCloud, joinCode: this.head ? '' : f.joinCode,
+            morningCount: f.morning, eveningCount: f.evening, alsoCloud: f.alsoCloud, joinCode: this.head ? '' : f.joinCode, invite: this.askInvite ? f.invite : '',
             department: f.department, college: f.college, university: f.university,
           });
           this.key = r.recoveryKey;
           this.notes = [
             r.deptError && `${this.head ? 'لم يُنشأ القسم' : 'لم يُرسل طلب الانضمام إلى القسم'}: ${r.deptError}. أعد المحاولة من صفحة «القسم».`,
-            this.info.mode === 'local' && this.info.cloudConfigured && f.alsoCloud && !r.cloudLinked && 'تعذّر إنشاء الحساب على الموقع الآن (لا يوجد إنترنت، أو أن اسم المستخدم مستخدم هناك). يمكنك ربطه لاحقاً من الإعدادات.',
+            r.cloudError && `لم يُنشأ الحساب على الموقع: ${r.cloudError}. يمكنك ربطه لاحقاً من الإعدادات.`,
           ].filter(Boolean);
           this.keyState = r.state;
           this.mode = 'key';
@@ -70,6 +76,7 @@ export const AuthView = {
         }
       } catch (e) {
         this.error = e.message;
+        if (e.code === 'INVITE') this.invite = true;
       } finally {
         this.busy = false;
       }
@@ -147,6 +154,7 @@ export const AuthView = {
               <field label="رمز القسم (إن وُجد)" hint="يعطيه رئيس القسم لأساتذته، ويمكن إضافته لاحقاً."><input class="input ltr" v-model="f.joinCode" autocomplete="off" placeholder="ABCD-1234" style="text-align:center"></field>
             </template>
             <label class="check" v-if="info.mode === 'local' && info.cloudConfigured"><input type="checkbox" v-model="f.alsoCloud"><span>أنشئ الحساب على الموقع أيضاً لتصل بياناتك إلى حسابك على الإنترنت</span></label>
+            <field v-if="askInvite" label="كلمة التسجيل" hint="تعطيها إدارة النظام للأساتذة، فلا ينشئ حساباً غيرهم."><input class="input" v-model="f.invite" dir="auto" autocomplete="off" autocapitalize="none"></field>
             <div class="err" role="alert" v-if="error">{{ error }}</div>
             <button class="btn primary lg block" :disabled="busy">{{ busy ? 'جارٍ الإنشاء...' : 'إنشاء الحساب' }}</button>
           </form>
