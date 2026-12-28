@@ -8,6 +8,7 @@
 التشغيل:  py server.py            (أو انقر مرتين على «Start-Hadir.bat»)
 خيارات:   --port 7676  --site <مجلد الموقع>  --data <مجلد البيانات>  --no-browser
           --allow-remote-teacher   (السماح بفتح صفحة الأستاذ من جهاز آخر في الشبكة)
+          --wait-minutes 15        (مدة منع الدخول بعد أن يسجّل الطالب خروجه)
 
 البيانات تُحفظ في ملف data/hadir.db بجانب هذا الملف.
 """
@@ -15,6 +16,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
@@ -29,7 +31,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, unquote
 
-VERSION = '2.2.0'
+VERSION = '2.3.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
 USERNAME_RE = re.compile(r'^[a-z0-9_.\-\u0621-\u064a\u0660-\u0669]{3,32}$')
 CODE_RE = re.compile(r'^[A-Za-z0-9]{8}$')
@@ -41,7 +43,7 @@ UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 KEY_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 PBKDF2_ROUNDS = 200_000
-PUBLIC_FUNCS = {'time', 'submit', 'result', 'student_login'}
+PUBLIC_FUNCS = {'time', 'submit', 'result', 'student_login', 'student_logout', 'student_state'}
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -87,19 +89,14 @@ def new_recovery():
     return '%s-%s-%s' % (r[:4], r[4:8], r[8:])
 
 
-# exam numbers and phone numbers in the form they are compared in
-# (the same rules as examKey / phoneKey in site/js/core/arabic.js and supabase/hadir.sql)
+# exam numbers and personal codes in the form they are compared in
+# (the same rules as examKey in site/js/core/arabic.js and supabase/hadir.sql)
 DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
 EXAM_SEP_RE = re.compile('[\\s\\-_/\\\\.\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
 
 
 def exam_key(v):
     return EXAM_SEP_RE.sub('', str(v or '').translate(DIGITS)).lower()
-
-
-def phone_key(v):
-    d = re.sub(r'[^0-9]', '', str(v or '').translate(DIGITS))
-    return d[-10:] if len(d) >= 7 else ''
 
 
 class Limiter:
@@ -122,16 +119,6 @@ class Limiter:
         if len(self.b) > 20000:
             self.b = {k: v for k, v in self.b.items() if v[0] > t - 3600000}
         return hits <= limit
-
-
-def num(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
-
-
-def sub(d, k):
-    """The object stored under a key of a document, or an empty one."""
-    v = d.get(k) if isinstance(d, dict) else None
-    return v if isinstance(v, dict) else {}
 
 
 def clean(text, max_len):
@@ -202,6 +189,11 @@ class Store:
           result text, result_at integer);
         create index if not exists scans_open on scans(account_id, id) where result is null;
         create index if not exists scans_device on scans(account_id, device, received_at);
+        create table if not exists seats (
+          account_id text not null, ex text not null, code text not null, phone text not null, host text,
+          since integer not null, closed_at integer, next_phone text, next_at integer, free_at integer,
+          primary key (account_id, ex, code));
+        create index if not exists seats_phone on seats(phone);
         create table if not exists meta (k text primary key, v text);
         ''')
         t = now_ms()
@@ -229,10 +221,11 @@ def account_json(a):
 
 # ---------------------------------------------------------------- API (same functions and parameters as supabase/hadir.sql)
 class Api:
-    def __init__(self, store):
+    def __init__(self, store, wait_ms=15 * 60000):
         self.s = store
+        self.wait_ms = wait_ms  # after signing out (hadir__wait in hadir.sql)
         self.limits = Limiter()
-        self._roster = (None, {}, {}, set())
+        self._roster = (None, {})
 
     # -- helpers
     def auth(self, token):
@@ -289,7 +282,7 @@ class Api:
 
     # -- public
     def fn_time(self, p, ctx):
-        return {'now': now_ms(), 'app': 'hadir'}
+        return {'now': now_ms(), 'app': 'hadir', 'schema': 3}
 
     def fn_register(self, p, ctx):
         user = str(p.get('p_username') or '').strip().lower()
@@ -402,7 +395,7 @@ class Api:
         a = self.get_account(acc)
         if not check_secret(p.get('p_password') or '', a['pw']):
             raise ApiError('BAD_PASSWORD')
-        for table in ('logins', 'docs', 'scans'):
+        for table in ('logins', 'docs', 'scans', 'seats'):
             self.s.run('delete from %s where account_id = ?' % table, (acc,))
         self.s.run('delete from accounts where id = ?', (acc,))
         return {'ok': True}
@@ -451,25 +444,34 @@ class Api:
         if not (isinstance(code, str) and CODE_RE.match(code) and isinstance(sid, str) and SID_RE.match(sid) and kind in ('scan', 'claim')
                 and isinstance(device, str) and DEVICE_RE.match(device) and isinstance(body, dict)):
             raise ApiError('BAD_REQUEST')
-        body = {k: v for k, v in body.items() if k not in ('ch', 'ip', 'host')}
-        text = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
-        if len(text.encode('utf-8')) > 4000:
+        body = {k: v for k, v in body.items() if k not in ('ch', 'ip', 'host', 'auth')}
+        if len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > 4000:
             raise ApiError('BAD_REQUEST')
-        a = self.s.one('select id from accounts where code = ?', (code,))
+        a = self.s.one('select * from accounts where code = ?', (code,))
         if not a:
             raise ApiError('UNKNOWN')
+        if 'v' in body:
+            device = sha(device)  # the secret id of the phone is not kept
         t = now_ms()
         if self.s.one('select count(*) n from scans where account_id = ? and device = ? and received_at > ?', (a['id'], device, t - 60000))['n'] >= 20:
             raise ApiError('RATE')
         if self.s.one('select count(*) n from scans where account_id = ? and result is null', (a['id'],))['n'] >= 3000:
             raise ApiError('FULL')
-        # the phone of one student cannot register another one, whichever teacher linked it
-        ex = exam_key(str(body.get('ex') or '')[:80])
-        if ex and a['id'] not in self.roster()[2]:
-            self.phone_state(ex, phone_key(str(body.get('ph') or '')[:40]), body.get('dev') or device, ctx.get('host'))
-        if ctx.get('host'):
-            body['host'] = ctx['host']
-            text = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
+        if 'v' in body:
+            # the scan carries the account that is open on the phone, written here: the phone cannot choose it,
+            # and the teacher sees only a hash of the phone's id
+            seat = next((r for r in self.s.all('select * from seats where phone = ? and account_id = ? and closed_at is null', (device, a['id']))
+                         if self.student(r)), None)
+            if not seat:
+                state = self.phone_state(device)
+                if not state['ok']:
+                    raise ApiError('LOGIN_REQUIRED', wait=state['wait'])
+                # signed in with the code another teacher gave: this teacher's list has its own
+                listed = any(e['acc'] == a['id'] for e in self.roster().get(exam_key(state['exam']), []))
+                raise ApiError('NEED_CODE' if listed else 'NOT_LISTED', teacher=a['display_name'], subject=a['subject'])
+            auth = {'ex': seat['ex'], 'code': seat['code'], 'at': seat['since'], 'free': seat['free_at']}
+            body.update(dev=device, auth={k: v for k, v in auth.items() if v is not None})
+        text = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
         receipt = secrets.token_hex(8)
         cur = self.s.run('insert into scans (account_id, sid, kind, body, device, ip, receipt, received_at) values (?,?,?,?,?,?,?,?)',
                          (a['id'], sid, kind, text, device, ctx.get('ip'), receipt, t))
@@ -512,90 +514,116 @@ class Api:
             n += cur.rowcount
         return {'n': n}
 
+    # -- students' accounts (the same rules as "students' accounts" in supabase/hadir.sql)
     def roster(self):
-        """Students of every teacher on this server: ({exam: [entry]}, {phone id: [entry]}, teachers who turned the
-        "one phone per student" setting off). Rebuilt when the documents change."""
+        """Students of every teacher on this server by exam number: {exam: [entry]}. Rebuilt when the documents change."""
         row = self.s.one("select (select v from meta where k = 'rev') rev, (select count(*) from docs) n")
         stamp = (row['rev'], row['n'])
         if self._roster[0] != stamp:
-            exams, phones, loose = {}, {}, set()
-            for r in self.s.all("select account_id, data from docs where key = 'acct'"):
-                if sub(json.loads(r['data']), 'settings').get('deviceBinding') is False:
-                    loose.add(r['account_id'])
-            for r in self.s.all("select account_id, data from docs where key like 'stu:%' and deleted = 0 order by updated_at desc"):
+            exams = {}
+            for r in self.s.all("select account_id, data from docs where key like 'stu:%' and deleted = 0"):
                 d = json.loads(r['data'])
                 ex = exam_key(d.get('studentNo'))
-                if not ex:
-                    continue
-                link = sub(sub(d, 'devices'), 'lan') if r['account_id'] not in loose else {}
-                e = {'name': d.get('name'), 'exam': d.get('studentNo'), 'ex': ex, 'ph': phone_key(d.get('phone')),
-                     'link': link if link.get('id') else None, 'released': sub(d, 'released')}
-                exams.setdefault(ex, []).append(e)
-                if e['link']:
-                    phones.setdefault(str(link['id']), []).append(e)
-            self._roster = (stamp, exams, phones, loose)
-        return self._roster[1:]
+                if ex:
+                    exams.setdefault(ex, []).append({'acc': r['account_id'], 'name': d.get('name'), 'exam': d.get('studentNo'), 'code': exam_key(d.get('code'))})
+            self._roster = (stamp, exams)
+        return self._roster[1]
 
-    def released(self, e):
-        """Did any teacher allow this student a new phone after this link was made? (hadir__released in hadir.sql)"""
-        link = e['link']
-        for o in self.roster()[0].get(e['ex'], []):
-            if e['ph'] and o['ph'] not in ('', e['ph']):
-                continue
-            at, old = num(o['released'].get('at')), sub(o['released'], 'lan')
-            if at > 0 and num(link.get('at')) <= at and (
-                    not old.get('id')  # no phone was linked in that list: every older link goes
-                    or old['id'] == link['id']  # this phone was removed
-                    or num(link.get('at')) < num(old.get('at'))):  # a phone from before the removed one
-                return True
-        return False
+    def student(self, seat):
+        """The student of the teacher's list a seat belongs to; None once the code was replaced or the student removed."""
+        return next((e for e in self.roster().get(seat['ex'], []) if e['acc'] == seat['account_id'] and e['code'] == seat['code']), None)
 
-    def phone_state(self, ex, ph, dev, host):
-        """One phone per student over all lists (hadir__phone_state in hadir.sql): is this phone linked to this student?
-        DEVICE_LOCKED or ACCOUNT_BOUND when one of them is linked to another. releasedAt: when a teacher allowed the
-        student a new phone after this one."""
-        exams, phones, _ = self.roster()
-        links = [e for e in phones.get(str(dev), []) if not self.released(e)]
-        if any(e['ex'] == ex for e in links):
-            return {'bound': True}
-        if links:
-            raise ApiError('DEVICE_LOCKED', name=links[-1]['name'])
-        for e in exams.get(ex, []):
-            # a phone has a separate id for each address of this PC, so links made through another address say nothing
-            if ph and e['ph'] == ph and e['link'] and e['link'].get('host', host) == host and not self.released(e):
-                raise ApiError('ACCOUNT_BOUND')
-        freed = [num(o['released'].get('at')) for o in exams.get(ex, []) if sub(o['released'], 'lan').get('id') == dev]
-        return {'bound': False, 'releasedAt': max(freed, default=None)}
+    def phone_state(self, phone):
+        """{ok, name, exam, since} when a student is signed in on the phone, or {ok: False, wait}: the seconds left until
+        somebody can sign in on it."""
+        t, wait = now_ms(), 0
+        for r in self.s.all('select * from seats where phone = ? and (closed_at is null or closed_at > ?) order by closed_at is not null, since desc',
+                            (phone, t - self.wait_ms)):
+            e = self.student(r)
+            if e and r['closed_at'] is None:
+                return {'ok': True, 'name': e['name'], 'exam': e['exam'], 'since': r['since']}
+            if e:
+                wait = max(wait, r['closed_at'] + self.wait_ms - t)
+        return {'ok': False, 'wait': math.ceil(wait / 1000)}
+
+    def phone_id(self, p):
+        dev = p.get('p_dev')
+        if not isinstance(dev, str) or not DEVICE_RE.match(dev):
+            raise ApiError('BAD_INPUT')
+        return sha(dev)
 
     def fn_student_login(self, p, ctx):
-        """The student page signs in with the exam number and phone of a teacher's list (see hadir_student_login)."""
-        ex = exam_key(str(p.get('p_exam') or '')[:80])
-        ph = phone_key(str(p.get('p_phone') or '')[:40])
-        dev = p.get('p_dev')
-        ip = ctx.get('ip') or '-'
-        if not ex or len(ex) > 40:
+        """A student signs in with the exam number and the personal code of a teacher's list (hadir_student_login in hadir.sql)."""
+        ex, code = exam_key(str(p.get('p_exam') or '')[:80]), exam_key(str(p.get('p_code') or '')[:80])
+        phone = self.phone_id(p)
+        ip, host, lim, t = ctx.get('ip') or '-', ctx.get('host'), self.limits, now_ms()
+        if not ex or len(ex) > 40 or not code:
             raise ApiError('BAD_INPUT')
-        state, conflict = {}, None
-        if isinstance(dev, str) and DEVICE_RE.match(dev):
-            try:
-                state = self.phone_state(ex, ph, dev, ctx.get('host'))
-            except ApiError as e:
-                conflict = e
-        lim = self.limits
-        # a phone already linked to this student is not guessing numbers: it only asks whether it is still linked
-        if not state.get('bound') and (lim.full('bad:' + ip, 60, 600000) or not lim.hit('ip:' + ip, 300, 600000)
-                                       or not lim.hit('exam:' + ex, 15, 600000)):
+        listed = self.roster().get(ex, [])
+        if p.get('p_teacher') is not None:
+            a = self.s.one('select id from accounts where code = ?', (str(p['p_teacher']),))
+            if not a:
+                raise ApiError('UNKNOWN')
+            listed = [e for e in listed if e['acc'] == a['id']]
+        if lim.full('bad:' + ip, 200, 600000) or lim.full('ex:' + ex, 10, 900000) or not lim.hit('ip:' + ip, 600, 600000):
             raise ApiError('RATE')
-        found = self.roster()[0].get(ex, [])
-        hit = next((e for e in found if ph and e['ph'] == ph), None)
-        who = hit or next((e for e in found if not e['ph']), None)
-        if not who:
+        state = self.phone_state(phone)
+        if state.get('wait'):
+            raise ApiError('PHONE_WAIT', wait=state['wait'])
+        lists = sorted({e['acc'] for e in listed if e['code'] == code})
+        if not lists:
+            if listed and not any(e['code'] for e in listed):
+                raise ApiError('NO_CODE')  # the teacher has not made the codes yet
             lim.hit('bad:' + ip, 10 ** 9, 600000)
-            raise ApiError('BAD_PHONE' if found else 'NO_EXAM')
-        if conflict:
-            raise conflict
-        return {'ok': True, 'name': who['name'], 'exam': who['exam'], 'phoneListed': bool(hit),
-                'bound': state.get('bound'), 'releasedAt': state.get('releasedAt'), 'now': now_ms()}
+            if listed:
+                lim.hit('ex:' + ex, 10 ** 9, 900000)
+            raise ApiError('BAD_CODE' if listed else 'NO_EXAM')
+        # another student is signed in on this phone (two students of one teacher can have the same number, never the same code)
+        for r in self.s.all('select * from seats where phone = ? and closed_at is null', (phone,)):
+            if (r['ex'] != ex or (r['account_id'] in lists and r['code'] != code)) and self.student(r):
+                raise ApiError('PHONE_OTHER', name=self.student(r)['name'])
+        error, wait = None, 0
+        for acc in lists:
+            r = self.s.one('select * from seats where account_id = ? and ex = ? and code = ?', (acc, ex, code))
+            if not r:
+                continue
+            if r['closed_at'] is not None:
+                if r['closed_at'] > t - self.wait_ms:
+                    error, wait = 'ACCOUNT_WAIT', max(wait, r['closed_at'] + self.wait_ms - t)
+            # the browser keeps a separate id for each address of this PC: an account opened through another address
+            # (the PC joined another network) is not on another phone
+            elif r['phone'] != phone and r['host'] == host:
+                at = r['next_at']
+                if r['next_phone'] != phone or at < t - 86400000:
+                    # the first time this phone asks: everything the student has open on the other phone moves together
+                    at = t + self.wait_ms
+                    self.s.run('update seats set next_phone = ?, next_at = ? where phone = ? and ex = ? and closed_at is null', (phone, at, r['phone'], ex))
+                if at > t:
+                    error, wait = error or 'ACCOUNT_OPEN', max(wait, at - t)
+        if error:
+            raise ApiError(error, wait=math.ceil(wait / 1000))
+        # until when this phone, or this account, had to wait: the teacher decides about codes scanned before that
+        free = None
+        for r in self.s.all('select * from seats where phone = ? or (ex = ? and code = ?)', (phone, ex, code)):
+            if (r['phone'] == phone or r['account_id'] in lists) and self.student(r):
+                end = r['closed_at'] + self.wait_ms if r['closed_at'] is not None else r['free_at'] if r['phone'] == phone else r['next_at']
+                free = max(free or 0, end or 0) or None
+        for acc in lists:
+            self.s.run('insert into seats (account_id, ex, code, phone, host, since, free_at) values (?,?,?,?,?,?,?) on conflict(account_id, ex, code) do update set '
+                       'since = case when phone = excluded.phone and closed_at is null then since else excluded.since end, phone = excluded.phone, '
+                       'host = excluded.host, closed_at = null, next_phone = null, next_at = null, free_at = excluded.free_at', (acc, ex, code, phone, host, t, free))
+            for r in self.s.all('select * from seats where account_id = ? and ex = ?', (acc, ex)):
+                if not self.student(r):  # what is left of a code that was replaced
+                    self.s.run('delete from seats where account_id = ? and ex = ? and code = ?', (acc, ex, r['code']))
+        return dict(self.phone_state(phone), now=now_ms())
+
+    def fn_student_state(self, p, ctx):
+        return dict(self.phone_state(self.phone_id(p)), now=now_ms())
+
+    def fn_student_logout(self, p, ctx):
+        phone = self.phone_id(p)
+        self.s.run('update seats set closed_at = ?, next_phone = null, next_at = null where phone = ? and closed_at is null', (now_ms(), phone))
+        return dict(self.phone_state(phone), now=now_ms())
 
     def call(self, name, params, ctx):
         fn = getattr(self, 'fn_' + name, None) if re.match(r'^[a-z_]{2,30}$', name or '') else None
@@ -736,6 +764,7 @@ def main():
     ap.add_argument('--data', default=os.path.join(HERE, 'data'))
     ap.add_argument('--no-browser', action='store_true')
     ap.add_argument('--allow-remote-teacher', action='store_true')
+    ap.add_argument('--wait-minutes', type=float, default=15, help=argparse.SUPPRESS)  # for the tests: the pages tell students 15
     ap.add_argument('--verbose', action='store_true')
     args = ap.parse_args()
 
@@ -750,7 +779,7 @@ def main():
         print('أغلق النافذة الأخرى أو شغّل:  py server.py --port 7777')
         return 3
     httpd.daemon_threads = True
-    httpd.api = Api(Store(os.path.join(args.data, 'hadir.db')))
+    httpd.api = Api(Store(os.path.join(args.data, 'hadir.db')), int(max(args.wait_minutes, 0) * 60000))
     httpd.site = site
     httpd.verbose = args.verbose
     httpd.allow_remote_teacher = args.allow_remote_teacher

@@ -1,7 +1,7 @@
 
 /**
- * Arabic name normalisation (to find the same name written differently), and the forms of exam
- * numbers and phone numbers used to recognise a student when they sign in.
+ * Arabic name normalisation (to find the same name written differently), and the forms in which exam
+ * numbers, personal codes and phone numbers are compared.
  */
 
 const DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06ED]/g;
@@ -31,14 +31,19 @@ function normalizeName(input) {
 }
 
 /**
- * The form of an exam number used to compare it: Latin digits, lower case, without spaces, separators
- * (- _ / \\ .) and the invisible direction marks that text copied from Excel or Word often carries.
+ * The form of an exam number or a personal code used to compare it: Latin digits, lower case, without spaces,
+ * separators (- _ / \\ .) and the invisible direction marks that text copied from Excel or Word often carries.
  * The same rule is in the student page (s/outbox.js), supabase/hadir.sql and local/server.py.
  */
 const EXAM_SEPARATORS = /[\s\-_/\\.\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
+/** Latin digits, without spaces, separators or invisible marks; upper and lower case stay as they are. */
+function compact(v) {
+  return toLatinDigits(String(v ?? '')).replace(EXAM_SEPARATORS, '');
+}
+
 function examKey(no) {
-  return toLatinDigits(String(no ?? '')).replace(EXAM_SEPARATORS, '').toLowerCase();
+  return compact(no).toLowerCase();
 }
 
 /**
@@ -51,4 +56,4 @@ function phoneKey(phone) {
   return d.length >= 7 ? d.slice(-10) : '';
 }
 
-export { normalizeName, examKey, phoneKey, toLatinDigits };
+export { normalizeName, examKey, phoneKey, compact, toLatinDigits };

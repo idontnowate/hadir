@@ -24,24 +24,37 @@
       <p>تسجيل حضور الطالب</p>
     </div>
     <form id="login-form" class="card login-card" novalidate autocomplete="off">
-      <h2>تسجيل الدخول</h2>
-      <p class="login-lead">أدخل رقمك الامتحاني ورقم هاتفك كما هما في سجلات عمادة الكلية. سجّل الدخول من هاتفك أنت: بعد أول تسجيل حضور يرتبط حسابك به ولا يمكن تسجيل الخروج منه.</p>
+      <h2 id="login-title">تسجيل الدخول</h2>
+      <p id="login-lead" class="login-lead"></p>
       <label class="field"><span>الرقم الامتحاني</span>
         <input id="login-exam" class="input ltr" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="next">
       </label>
-      <label class="field"><span>رقم الهاتف</span>
-        <input id="login-phone" class="input ltr" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XXXXXXXXX" maxlength="24" enterkeyhint="go">
+      <label class="field"><span>الرمز الشخصي</span>
+        <input id="login-code" class="input ltr code" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" enterkeyhint="go">
       </label>
+      <button id="login-letters" class="link" type="button">رقمي أو رمزي يحتوي حروفاً</button>
       <p id="login-error" class="error" role="alert"></p>
       <button id="login-btn" class="btn primary block lg" type="submit">دخول</button>
       <button id="login-cancel" class="btn ghost block" type="button" hidden>رجوع</button>
     </form>
+    <section id="login-wait" class="card wait-card" hidden>
+      <div class="sheet-icon pending" data-icon="hourglass"></div>
+      <h2 id="wait-title"></h2>
+      <p id="wait-text"></p>
+      <div id="wait-clock" class="wait-clock" role="timer" dir="ltr"></div>
+      <p id="wait-until" class="muted"></p>
+      <button id="wait-cancel" class="btn ghost block" type="button">الدخول بحساب آخر</button>
+    </section>
     <section id="login-held" class="card notice queued" hidden>
       <div class="notice-head"><span class="n-ic" data-icon="qr"></span><b>تم حفظ مسح رمز الحضور</b></div>
-      <p>سجّل دخولك الآن وسيُرسل حضورك مباشرة بوقت المسح.</p>
+      <p id="login-held-text"></p>
+    </section>
+    <section id="ios-card" class="card notice install" hidden>
+      <div class="notice-head"><span class="n-ic" data-icon="share"></span><b class="grow" id="ios-title"></b><button id="ios-close" class="icon-btn mini" aria-label="إخفاء" data-icon="x"></button></div>
+      <p id="ios-text"></p>
     </section>
     <ul class="features">
-      <li><span class="f-ic" data-icon="lock"></span><div><b>هاتفك هو بطاقتك</b><small>حساب واحد لكل هاتف، فلا يستطيع غيرك تسجيل حضورك.</small></div></li>
+      <li><span class="f-ic" data-icon="key"></span><div><b>رمزك الشخصي لك وحدك</b><small>يعطيك إياه الأستاذ. لا تعطه لأحد، فمن يعرفه يستطيع الدخول بحسابك.</small></div></li>
       <li><span class="f-ic" data-icon="wifiOff"></span><div><b>يعمل بدون إنترنت</b><small>يُحفظ المسح في هاتفك ويُرسل تلقائياً عند عودة الاتصال.</small></div></li>
     </ul>
     <button id="login-help" class="btn ghost block login-help" type="button"><span data-icon="help"></span> طريقة الاستخدام</button>
@@ -73,14 +86,14 @@
 
       <section id="install-card" class="card notice install" hidden>
         <div class="notice-head"><span class="n-ic" data-icon="download"></span><b class="grow">ثبّت صفحة الحضور على هاتفك</b><button id="install-close" class="icon-btn mini" aria-label="إخفاء" data-icon="x"></button></div>
-        <p id="install-text"></p>
-        <button id="btn-install" class="btn primary block" hidden>تثبيت</button>
+        <p>تفتحها بلمسة واحدة، وتعمل حتى بدون إنترنت.</p>
+        <button id="btn-install" class="btn primary block">تثبيت</button>
       </section>
 
       <section id="check-card" class="card notice warn" hidden>
-        <div class="notice-head"><span class="n-ic" data-icon="alert"></span><b id="check-title"></b></div>
+        <div class="notice-head"><span class="n-ic" data-icon="key"></span><b>أدخل رمزك الشخصي</b></div>
         <p id="check-text"></p>
-        <button id="btn-check" class="btn primary block">تعديل بيانات الدخول</button>
+        <button id="btn-check" class="btn primary block">إدخال الرمز</button>
       </section>
 
       <section id="queue-card" class="card notice queued" hidden>

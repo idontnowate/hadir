@@ -1,11 +1,14 @@
 // نفس الاختبارات تُشغَّل على الخادمين: Supabase (عبر PostgREST) والخادم المحلي (server.py)
 //   BACKEND=supabase PGRST_URL=http://localhost:54330 node --test tests/backend.test.mjs
 //   BACKEND=local node --test tests/backend.test.mjs
+// الانتظار 15 دقيقة بعد تسجيل الخروج يُختصر إلى ثوانٍ: الخادم المحلي بالخيار --wait-minutes، وقاعدة الاختبار بهذا الأمر:
+//   create or replace function hadir__wait() returns interval language sql immutable as $$ select interval '3 seconds' $$;
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -30,7 +33,7 @@ test.before(async () => {
   }
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'hadir-srv-'));
   const port = 17000 + Math.floor(Math.random() * 2000);
-  proc = spawn('python3', [path.join(ROOT, 'local', 'server.py'), '--port', String(port), '--data', data, '--no-browser'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  proc = spawn('python3', [path.join(ROOT, 'local', 'server.py'), '--port', String(port), '--data', data, '--no-browser', '--wait-minutes', '0.05'], { stdio: ['ignore', 'pipe', 'inherit'] });
   base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) {
     try { await fetch(`${base}/api/info`); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
@@ -121,7 +124,7 @@ test('student scans: submit, inbox, resolve, result, limits', async () => {
   assert.equal((await rpc('submit', { p_code: 'ZZZZZZZZ', p_sid: 'SESS000001', p_kind: 'scan', p_body: {}, p_device: dev })).error, 'UNKNOWN');
   assert.equal((await rpc('submit', { p_code: code, p_sid: 'x', p_kind: 'scan', p_body: {}, p_device: dev })).error, 'BAD_REQUEST');
   assert.equal((await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { big: 'x'.repeat(5000) }, p_device: dev })).error, 'BAD_REQUEST');
-  const s = await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 3, tok: 'abc', dev, ch: 'lan', ip: '1.2.3.4', host: 'forged' }, p_device: dev });
+  const s = await rpc('submit', { p_code: code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 3, tok: 'abc', dev, ch: 'lan', ip: '1.2.3.4', host: 'forged', auth: { ex: '1', code: '123456' } }, p_device: dev });
   assert.ok(s.id && s.receipt, JSON.stringify(s));
   assert.equal((await rpc('result', { p_id: s.id, p_receipt: 'wrong' })).error, 'NOT_FOUND');
   assert.equal((await rpc('result', { p_id: s.id, p_receipt: s.receipt })).done, false);
@@ -132,13 +135,10 @@ test('student scans: submit, inbox, resolve, result, limits', async () => {
   assert.equal(it.body.step, 3);
   assert.equal(it.body.ch, undefined, 'the phone cannot choose its channel');
   assert.equal(it.body.ip, undefined);
+  assert.equal(it.body.host, undefined);
+  assert.equal(it.body.auth, undefined, 'nor the account');
   assert.equal(it.ch, BACKEND === 'supabase' ? 'web' : 'lan');
-  if (BACKEND === 'local') {
-    assert.equal(it.ip, '127.0.0.1');
-    assert.equal(it.body.host, new URL(base).host, 'the address of this PC the phone used');
-  } else {
-    assert.equal(it.body.host, undefined);
-  }
+  if (BACKEND === 'local') assert.equal(it.ip, '127.0.0.1');
   assert.ok(Math.abs(it.receivedAt - Date.now()) < 60_000);
   const res = await rpc('resolve', { p_token: reg.token, p_results: [{ id: it.id, result: { ok: true, message: 'تم تسجيل حضورك بنجاح' } }] });
   assert.equal(res.n, 1);
@@ -164,155 +164,235 @@ test('student scans: submit, inbox, resolve, result, limits', async () => {
   assert.equal(last.error, 'RATE');
 });
 
-test('one phone per student: the sign-in and the scans follow the link made by any teacher', async () => {
-  const ch = BACKEND === 'supabase' ? 'web' : 'lan';
-  const n = String(Date.now()).slice(-7) + String(Math.floor(Math.random() * 900) + 100);
-  const t0 = Date.now() - 1_000_000;
-  const S = { no: `${n}1`, name: 'أحمد علي حسين', phone: '07701110001' };
-  const F = { no: `${n}2`, name: 'زينب كريم عبد الله', phone: '07701110002' };
-  const N = { no: `${n}3`, name: 'مريم سعد', phone: '' };
-  const phone = (k) => `phone${k}-${n}`;
-  const teacher = async (subject) => {
-    const reg = await rpc('register', { p_username: uniq(), p_password: 'secret12', p_display_name: 'أستاذ', p_subject: subject });
-    const revs = {};
-    /** Save documents the way the teacher's page does. */
-    const put = async (docs) => {
-      const res = await rpc('push', { p_token: reg.token, p_docs: Object.entries(docs).map(([key, data]) => ({ key, base: revs[key] || 0, data })) });
-      for (const r of res.results) { assert.ok(r.ok, JSON.stringify(r)); revs[r.key] = r.rev; }
-    };
-    const stu = (s, extra = {}) => ({ [`stu:st${s.no}`]: { id: `st${s.no}`, sectionId: 'sec1', name: s.name, studentNo: s.no, phone: s.phone, devices: {}, ...extra } });
-    return { code: reg.account.code, put, stu };
+// ------------------------------------------------------------------ students' accounts
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const digits = () => String(Date.now()).slice(-7) + String(Math.floor(Math.random() * 900) + 100);
+// a different address for every run, so that the address limits of earlier runs do not count (Supabase reads x-forwarded-for)
+const address = () => ({ 'x-forwarded-for': `10.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}` });
+
+/** A teacher with a list: put({ ahmad: {name, no, code, ...} }) saves students the way the teacher's page does. */
+async function teacher(subject, displayName = 'أستاذ') {
+  const reg = await rpc('register', { p_username: uniq(), p_password: 'secret12', p_display_name: displayName, p_subject: subject });
+  const revs = {};
+  const put = async (students) => {
+    const docs = Object.entries(students).map(([id, x]) => ({
+      key: `stu:test-${id}`, base: revs[`stu:test-${id}`] || 0, deleted: !!x.deleted,
+      data: { id, sectionId: 'sec1', name: x.name, studentNo: x.no, phone: x.phone || '', ...(x.code ? { code: x.code } : {}) },
+    }));
+    const res = await rpc('push', { p_token: reg.token, p_docs: docs });
+    for (const r of res.results) { assert.ok(r.ok, JSON.stringify(r)); revs[r.key] = r.rev; }
   };
-  const link = (k, at, extra = {}) => ({ devices: { [ch]: { id: phone(k), at, ...extra } } });
-  const ip = { 'x-forwarded-for': `10.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.7` };
-  const login = (s, k, ph = s.phone) => rpc('student_login', { p_exam: s.no, p_phone: ph, ...(k ? { p_dev: phone(k) } : {}) }, undefined, ip);
-  const submit = (t, s, k) => rpc('submit', { p_code: t.code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 1, tok: 'x', dev: phone(k), ex: s.no, ph: s.phone.slice(1), host: 'forged' }, p_device: phone(k) });
+  const inbox = async () => {
+    const { items } = await rpc('inbox', { p_token: reg.token });
+    await rpc('resolve', { p_token: reg.token, p_results: items.map((x) => ({ id: x.id, result: { ok: true } })) });
+    return items.map((x) => x.body);
+  };
+  return { code: reg.account.code, put, inbox };
+}
 
-  const x = await teacher('رياضيات');
-  const y = await teacher('فيزياء');
-  await x.put({ ...x.stu(S), ...x.stu(F), ...x.stu(N) });
-  await y.put({ ...y.stu(S), ...y.stu(F) });
-  let r = await login(S, 'A');
+/** What the student page of one phone asks the server. */
+function phoneOf(id) {
+  const ip = address();
+  return {
+    id,
+    login: (no, code, more = {}) => rpc('student_login', { p_exam: no, p_code: code, p_dev: id, ...more }, undefined, ip),
+    state: () => rpc('student_state', { p_dev: id }),
+    logout: () => rpc('student_logout', { p_dev: id }),
+    scan: (t, body = {}) => rpc('submit', { p_code: t.code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { v: 3, step: 1, tok: 'x', ...body }, p_device: id }),
+  };
+}
+
+test('a student signs in with the exam number and the personal code', async () => {
+  const n = digits();
+  const x = await teacher('رياضيات', 'د. علي');
+  const y = await teacher('فيزياء', 'د. سعاد');
+  const z = await teacher('كيمياء');
+  await x.put({
+    ahmad: { name: 'أحمد علي حسين', no: `${n}1`, code: '482913' },
+    zainab: { name: 'زينب كريم', no: `${n}2`, code: 'Ab-12 34' },
+    gone: { name: 'محذوف', no: `${n}4`, code: '555555', deleted: true },
+    // lists numbered 1, 2, 3... in each section: two students of one teacher with the same number
+    ali: { name: 'علي (الشعبة أ)', no: `${n}7`, code: '111111' },
+    omar: { name: 'عمر (الشعبة ب)', no: `${n}7`, code: '222222' },
+  });
+  await y.put({ ahmad: { name: 'احمد علي حسين', no: `${n}1`, code: '700700' }, sara: { name: 'سارة', no: `${n}5` } });
+  const a = phoneOf(`phoneA-${n}`);
+  assert.equal((await a.state()).ok, false);
+  assert.equal((await a.state()).wait, 0);
+  assert.equal((await a.scan(x)).error, 'LOGIN_REQUIRED');
+
+  assert.equal((await a.login(`${n}1`, '482914')).error, 'BAD_CODE');
+  assert.equal((await a.login(`${n}9`, '482913')).error, 'NO_EXAM');
+  assert.equal((await a.login(`${n}4`, '555555')).error, 'NO_EXAM', 'a deleted student cannot sign in');
+  assert.equal((await a.login(`${n}5`, '123456')).error, 'NO_CODE', 'the teacher has not made the codes yet');
+  assert.equal((await a.login('  ', '482913')).error, 'BAD_INPUT');
+  assert.equal((await a.login(`${n}1`, ' ')).error, 'BAD_INPUT');
+  assert.equal((await rpc('student_login', { p_exam: `${n}1`, p_code: '482913', p_dev: 'x' })).error, 'BAD_INPUT');
+  // written differently: Arabic digits, spaces, an invisible mark from a copied cell
+  const arabic = (t) => t.replace(/\d/g, (d) => '٠١٢٣٤٥٦٧٨٩'[d]);
+  let r = await a.login(`\u200f${arabic(`${n}1`)} `, arabic('482 913'));
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(r.bound, false);
+  assert.equal(r.name, 'أحمد علي حسين');
+  assert.equal(r.exam, `${n}1`);
+  assert.ok(Math.abs(r.since - r.now) < 5000);
+  assert.equal((await a.state()).name, 'أحمد علي حسين');
+  assert.equal((await a.login(`${n}1`, '482913')).since, r.since, 'signing in again on the same phone changes nothing');
 
-  // the first accepted scan with teacher X linked S to phone A
-  await x.put(x.stu(S, link('A', t0)));
-  assert.equal((await login(S, 'A')).bound, true);
-  assert.equal((await login(S, 'B')).error, 'ACCOUNT_BOUND', 'the account does not open on another phone');
-  assert.equal((await login(S, 'B', '07709999999')).error, 'BAD_PHONE', 'and says nothing more to someone guessing');
-  r = await login(F, 'A');
-  assert.equal(r.error, 'DEVICE_LOCKED', 'another student cannot use the phone');
-  assert.equal(r.name, S.name);
-  r = await login(S);
-  assert.equal(r.ok, true, 'a student page from before the lock still signs in');
-  assert.equal(typeof r.bound, 'object');
-  for (let i = 0; i < 20; i++) assert.equal((await login(S, 'A')).ok, true, 'a linked phone can ask as often as it likes');
+  // the scan reaches the teacher with the account that is open on the phone, whatever the phone says
+  assert.ok((await a.scan(x, { auth: { ex: `${n}2`, code: 'ab1234' }, ex: `${n}2`, dev: 'forged', host: 'forged' })).id);
+  const [body] = await x.inbox();
+  assert.deepEqual(body.auth, { ex: `${n}1`, code: '482913', at: r.since });
+  assert.equal(body.dev, createHash('sha256').update(a.id).digest('hex'), 'the teacher does not see the secret id of the phone');
+  assert.equal(body.host, undefined);
 
-  // the same for scans, whichever teacher receives them
-  assert.equal((await submit(y, F, 'A')).error, 'DEVICE_LOCKED');
-  assert.equal((await submit(y, S, 'B')).error, 'ACCOUNT_BOUND');
-  assert.ok((await submit(y, S, 'A')).id);
-  // a teacher who turned "one phone per student" off is left out, both ways
-  await y.put({ acct: { settings: { deviceBinding: false }, su: 1, profile: {}, pu: 1 } });
-  assert.ok((await submit(y, F, 'A')).id);
-  await y.put(y.stu(F, link('Z', t0)));
-  assert.equal((await login(F, 'C')).bound, false);
-  await y.put({ acct: { settings: { deviceBinding: true }, su: 2, profile: {}, pu: 1 }, ...y.stu(F) });
+  // another teacher has another code for the same student, and a third one does not know the student
+  r = await a.scan(y);
+  assert.deepEqual([r.error, r.teacher, r.subject], ['NEED_CODE', 'د. سعاد', 'فيزياء']);
+  assert.equal((await a.login(`${n}1`, '482913', { p_teacher: y.code })).error, 'BAD_CODE');
+  assert.equal((await a.login(`${n}1`, '700700', { p_teacher: 'ZZZZZZZZ' })).error, 'UNKNOWN');
+  assert.equal((await a.login(`${n}1`, '700700', { p_teacher: y.code })).ok, true);
+  assert.ok((await a.scan(y)).id);
+  assert.ok((await a.scan(x)).id, 'the first teacher still knows the phone');
+  assert.equal((await a.scan(z)).error, 'NOT_LISTED');
 
-  // no phone number in the list: the same exam number can be another student of another teacher, so nobody is refused
-  await x.put(x.stu(N, link('D', t0)));
-  assert.equal((await login(N, 'E', '07805555555')).bound, false);
-  assert.equal((await login(N, 'D', '07805555555')).bound, true);
+  // nobody else signs in on this phone meanwhile
+  r = await a.login(`${n}2`, 'AB1234');
+  assert.deepEqual([r.error, r.name], ['PHONE_OTHER', 'أحمد علي حسين']);
+  const b = phoneOf(`phoneB-${n}`);
+  assert.equal((await b.login(`${n}2`, 'AB1234')).ok, true, 'letters in either case');
+  // the same number, not the same student
+  const c = phoneOf(`phoneC-${n}`);
+  assert.equal((await c.login(`${n}7`, '111111')).name, 'علي (الشعبة أ)');
+  assert.equal((await c.login(`${n}7`, '222222')).error, 'PHONE_OTHER');
+  assert.equal((await phoneOf(`phoneD-${n}`).login(`${n}7`, '222222')).name, 'عمر (الشعبة ب)');
 
-  // S has a new phone: X removes the link, and the old link with Y no longer counts for the sign-in
-  await y.put(y.stu(S, link('A', t0 + 5000)));
-  assert.equal((await login(S, 'B')).error, 'ACCOUNT_BOUND');
-  await x.put(x.stu(S, { released: { [ch]: { id: phone('A'), at: t0 }, at: t0 + 10_000 } }));
-  assert.equal((await login(S, 'B')).bound, false);
-  r = await login(S, 'A');
-  assert.equal(r.bound, false);
-  assert.equal(r.releasedAt, t0 + 10_000, 'the old phone hears that it was released');
-  assert.equal((await login(F, 'A')).ok, true, 'the old phone is free');
-  // registered with X from the new phone; Y removes the old link later: the new one stays
-  await x.put(x.stu(S, { ...link('B', t0 + 20_000), released: { [ch]: { id: phone('A'), at: t0 }, at: t0 + 10_000 } }));
-  await y.put(y.stu(S, { released: { [ch]: { id: phone('A'), at: t0 + 5000 }, at: t0 + 30_000 } }));
-  assert.equal((await login(S, 'B')).bound, true);
-  assert.equal((await login(S, 'A')).error, 'ACCOUNT_BOUND');
-  assert.equal((await login(F, 'B')).error, 'DEVICE_LOCKED');
-  // a teacher who has no phone linked for S allows a new one: every older link goes
-  await y.put(y.stu(S, { released: { at: t0 + 40_000 } }));
-  assert.equal((await login(S, 'C')).bound, false);
-
-  if (BACKEND === 'supabase') {
-    // a teacher's PC with a wrong clock (a link from next year): any other teacher can still release it
-    await y.put(y.stu(S, link('W', Date.now() + 365 * 86400_000)));
-    assert.equal((await login(S, 'C')).error, 'ACCOUNT_BOUND');
-    await x.put(x.stu(S, { released: { at: Date.now() + 1000 } }));
-    assert.equal((await login(S, 'C')).bound, false);
-  } else {
-    // the hall PC joined another network: phones have a new id for its new address, and are not refused for the old one
-    await x.put(x.stu(S, link('B', t0 + 50_000, { host: new URL(base).host })));
-    assert.equal((await login(S, 'C')).error, 'ACCOUNT_BOUND');
-    await x.put(x.stu(S, link('B', t0 + 50_000, { host: '10.9.9.9:7676' })));
-    assert.equal((await login(S, 'C')).bound, false);
-  }
+  // the deanship's list came with the codes: one code for every teacher
+  await x.put({ mariam: { name: 'مريم سعد', no: `${n}8`, code: '808080' } });
+  await y.put({ mariam: { name: 'مريم سعد', no: `${n}8`, code: '808080' } });
+  const e = phoneOf(`phoneE-${n}`);
+  assert.equal((await e.login(`${n}8`, '808080')).ok, true);
+  assert.ok((await e.scan(x)).id);
+  assert.ok((await e.scan(y)).id);
 });
 
-test('student sign-in: exam number and phone from a teacher list', async () => {
-  const reg = await rpc('register', { p_username: uniq(), p_password: 'secret12', p_display_name: 'أستاذ', p_subject: 'رياضيات' });
-  const n = String(Date.now()).slice(-7) + String(Math.floor(Math.random() * 900) + 100);
-  const ex = (i) => `${n}${i}`;
-  const stu = (i, name, phone, extra = {}) => ({ key: `stu:st${n}${i}`, base: 0, data: { id: `st${n}${i}`, sectionId: 'sec1', name, studentNo: ex(i), phone, devices: {}, ...extra } });
-  const pushed = await rpc('push', { p_token: reg.token, p_docs: [
-    stu(1, 'أحمد علي حسين', '07701110001'),
-    stu(2, 'زينب كريم', ''),
-    stu(3, 'محمد جاسم', '07701110003'),
-    { ...stu(4, 'محذوف', '07701110004'), deleted: true },
-  ] });
-  assert.ok(pushed.results.every((r) => r.ok), JSON.stringify(pushed));
-  // a different address for every run, so the address limits of earlier runs do not count (Supabase reads x-forwarded-for)
-  const ip = () => ({ 'x-forwarded-for': `10.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}` });
-  const me = ip();
-  const login = (exam, phone, h = me) => rpc('student_login', { p_exam: exam, p_phone: phone }, undefined, h);
+test('signing out: nobody opens the account, and nobody uses the phone, until the time is over', async (t) => {
+  const n = digits();
+  const x = await teacher('رياضيات');
+  const y = await teacher('فيزياء');
+  const S = { name: 'أحمد علي حسين', no: `${n}1`, code: '482913' };
+  const F = { name: 'زينب كريم', no: `${n}2`, code: '551200' };
+  await x.put({ s: S, f: F });
+  await y.put({ s: { ...S, code: '700700' } });
+  const [a, b, c] = ['A', 'B', 'C'].map((k) => phoneOf(`phone${k}-${n}`));
+  assert.equal((await a.login(S.no, S.code)).ok, true);
+  assert.equal((await a.login(S.no, '700700')).ok, true);
 
-  // written differently: Arabic digits, +964, spaces, an invisible mark from a copied cell
-  const arabic = ex(1).replace(/\d/g, (d) => '٠١٢٣٤٥٦٧٨٩'[d]);
-  const ok = await login(`\u200f${arabic} `, '+964 770 111 0001');
-  assert.equal(ok.ok, true, JSON.stringify(ok));
-  assert.equal(ok.name, 'أحمد علي حسين');
-  assert.equal(ok.exam, ex(1));
-  assert.equal(ok.phoneListed, true);
-  assert.equal((await login(ex(1), '07709999999')).error, 'BAD_PHONE');
-  assert.equal((await login(ex(3), '')).error, 'BAD_PHONE');
-  assert.equal((await login(`${n}99`, '07701110001')).error, 'NO_EXAM');
-  assert.equal((await login(ex(4), '07701110004')).error, 'NO_EXAM', 'a deleted student cannot sign in');
-  assert.equal((await login('  ', '07701110001')).error, 'BAD_INPUT');
-  // no phone in the list: the exam number alone signs in
-  const open = await login(ex(2), '07805555555');
-  assert.equal(open.ok, true);
-  assert.equal(open.name, 'زينب كريم');
-  assert.equal(open.phoneListed, false);
-  // the list changes: the teacher adds the phone
-  const pulled = await rpc('pull', { p_token: reg.token, p_since: 0 });
-  const doc2 = pulled.docs.find((d) => d.key === `stu:st${n}2`);
-  await rpc('push', { p_token: reg.token, p_docs: [{ key: doc2.key, base: doc2.rev, data: { ...doc2.data, phone: '07801112222' } }] });
-  assert.equal((await login(ex(2), '07805555555')).error, 'BAD_PHONE');
-  assert.equal((await login(ex(2), '7801112222')).ok, true);
+  // open on another phone: it moves after the same time, and the first phone works until then
+  let r = await b.login(S.no, S.code);
+  assert.equal(r.error, 'ACCOUNT_OPEN');
+  const wait = r.wait;
+  assert.ok(wait > 0);
+  assert.ok((await a.scan(x)).id);
+  if (wait > 10) return t.diagnostic(`the wait is ${wait} s: the rest needs a shorter one (see the top of this file)`);
+  assert.equal((await c.login(F.no, F.code)).ok, true);
+  await sleep(wait * 1000 + 200);
+  assert.ok((await a.scan(x)).id, 'the other phone did not come back');
+  assert.equal((await b.login(S.no, S.code)).ok, true);
+  assert.equal((await b.login(S.no, '700700')).ok, true, 'the accounts of all teachers move together');
+  assert.equal((await a.scan(x)).error, 'LOGIN_REQUIRED');
+  assert.equal((await a.state()).ok, false);
+  assert.ok((await b.scan(x)).id);
+  // the teacher's page learns until when the student had to wait, to decide about codes scanned meanwhile
+  let last = (await x.inbox()).pop();
+  assert.ok(last.auth.free <= last.auth.at && last.auth.free > last.auth.at - 5000, JSON.stringify(last.auth));
 
-  // guessing the phone of one exam number is limited
+  // signing out
+  assert.equal((await a.logout()).wait, 0, 'nobody was signed in on this phone');
+  r = await b.logout();
+  assert.equal(r.ok, false);
+  assert.ok(Math.abs(r.wait - wait) <= 1, JSON.stringify(r));
+  r = await b.scan(x);
+  assert.equal(r.error, 'LOGIN_REQUIRED');
+  assert.ok(r.wait > 0);
+  assert.ok((await b.state()).wait > 0);
+  for (const [phone, no, code, error] of [
+    [b, S.no, S.code, 'PHONE_WAIT'], // the same student on the same phone
+    [b, F.no, F.code, 'PHONE_WAIT'], // another student on this phone
+    [a, S.no, S.code, 'ACCOUNT_WAIT'], // the student on another phone
+    [a, S.no, '700700', 'ACCOUNT_WAIT'], // also with the other teacher
+  ]) {
+    r = await phone.login(no, code);
+    assert.equal(r.error, error);
+    assert.ok(r.wait > 0 && r.wait <= wait);
+  }
+  assert.equal((await a.login(S.no, '999999')).error, 'BAD_CODE', 'the wait is not told to somebody who does not have the code');
+  await sleep(wait * 1000 + 200);
+  assert.equal((await b.state()).wait, 0);
+  assert.equal((await a.login(S.no, S.code)).ok, true);
+  assert.equal((await b.login(F.no, F.code)).error, 'ACCOUNT_OPEN');
+  await c.logout();
+  await sleep(wait * 1000 + 200);
+  assert.equal((await b.login(F.no, F.code)).ok, true, 'another student, after the time is over');
+  assert.ok((await a.scan(x)).id);
+  assert.ok((await b.scan(x)).id);
+  for (last of (await x.inbox()).slice(-2)) assert.ok(last.auth.free > last.auth.at - 5000 && last.auth.free <= last.auth.at, JSON.stringify(last.auth));
+
+  // a new code from the teacher ends the old sign-in at once, and opens without waiting
+  await a.logout();
+  assert.equal((await a.login(S.no, S.code)).error, 'PHONE_WAIT');
+  await x.put({ s: { ...S, code: '919191' } });
+  await y.put({ s: { ...S, code: '919191' } });
+  assert.equal((await a.login(S.no, S.code)).error, 'BAD_CODE');
+  assert.equal((await a.login(S.no, '919191')).ok, true);
+  assert.ok((await a.scan(x)).id);
+  assert.ok((await a.scan(y)).id);
+  assert.equal((await x.inbox()).pop().auth.free, undefined, 'a new code: there was nothing to wait for');
+  await x.put({ s: { ...S, code: '828282' } });
+  assert.equal((await a.scan(x)).error, 'NEED_CODE', 'still signed in with the other teacher');
+  await y.put({ s: { ...S, code: '828282' } });
+  assert.equal((await a.scan(x)).error, 'LOGIN_REQUIRED');
+  assert.equal((await phoneOf(`phoneZ-${n}`).login(S.no, '828282')).ok, true, 'on any phone');
+});
+
+test('guessing codes is limited', async () => {
+  const n = digits();
+  const x = await teacher('رياضيات');
+  await x.put({ s: { name: 'أحمد علي حسين', no: `${n}1`, code: '482913' }, f: { name: 'زينب كريم', no: `${n}2`, code: '551200' }, m: { name: 'محمد جاسم', no: `${n}3`, code: '661300' } });
+  const signedIn = phoneOf(`phoneS-${n}`);
+  assert.equal((await signedIn.login(`${n}1`, '482913')).ok, true);
+  // for one exam number, from any address
   let last;
-  for (let i = 0; i < 16; i++) last = await login(ex(3), `0770000${String(i).padStart(4, '0')}`, ip());
+  for (let i = 0; i < 11; i++) last = await phoneOf(`guess${i}-${n}`).login(`${n}1`, String(100000 + i));
   assert.equal(last.error, 'RATE');
-  // and so are many wrong numbers from one address (the hall server sees all these requests from 127.0.0.1,
-  // so the wrong numbers above count too)
-  const bad = ip();
+  assert.equal((await phoneOf(`guessX-${n}`).login(`${n}1`, '482913')).error, 'RATE', 'the right code is not told either');
+  assert.ok((await signedIn.scan(x)).id, 'the student who is signed in is not disturbed');
+  assert.equal((await phoneOf(`phoneF-${n}`).login(`${n}2`, '551200')).ok, true, 'nor are the others');
+  // and from one address (the hall server sees all these requests from 127.0.0.1, so the wrong codes above count too)
+  const one = phoneOf(`guessY-${n}`);
   let tries = 0;
-  do { last = await login(`${n}9${tries}`, '07701110001', bad); tries++; } while (last.error === 'NO_EXAM' && tries < 80);
+  do { last = await one.login(`${n}9${tries}`, '482913'); tries++; } while (last.error === 'NO_EXAM' && tries < 250);
   assert.equal(last.error, 'RATE');
-  assert.ok(tries > (BACKEND === 'local' ? 30 : 60), `limited after ${tries} tries`);
-  assert.equal((await login(ex(1), '07701110001', bad)).error, 'RATE');
-  if (BACKEND === 'supabase') assert.equal((await login(ex(1), '07701110001', ip())).ok, true, 'other addresses are not affected');
+  assert.ok(tries > (BACKEND === 'local' ? 150 : 200), `limited after ${tries} tries`);
+  assert.equal((await one.login(`${n}3`, '661300')).error, 'RATE');
+  if (BACKEND === 'supabase') assert.equal((await phoneOf(`phoneM-${n}`).login(`${n}3`, '661300')).ok, true, 'other addresses are not affected');
+});
+
+test('website only: pages from before the personal codes keep working until they are updated', { skip: BACKEND !== 'supabase' }, async () => {
+  const n = digits();
+  const x = await teacher('رياضيات');
+  await x.put({ s: { name: 'أحمد علي حسين', no: `${n}1`, phone: '07701110001', code: '482913' }, f: { name: 'زينب كريم', no: `${n}2` } });
+  const dev = `phoneO-${n}`;
+  const login = (no, phone) => rpc('student_login', { p_exam: no, p_phone: phone, p_dev: dev }, undefined, address());
+  const r = await login(`${n}1`, '+964 770 111 0001');
+  assert.deepEqual([r.ok, r.name, r.phoneListed], [true, 'أحمد علي حسين', true]);
+  assert.equal((await login(`${n}1`, '07709999999')).error, 'BAD_PHONE');
+  assert.equal((await login(`${n}2`, '07709999999')).phoneListed, false);
+  assert.equal((await rpc('student_state', { p_dev: dev })).ok, false, 'the phone number opens no account');
+  // their scans reach the teacher's page as they are
+  assert.ok((await rpc('submit', { p_code: x.code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 1, tok: 'x', dev, ex: `${n}1`, ph: '7701110001', auth: { ex: 'x' } }, p_device: dev })).id);
+  const [body] = await x.inbox();
+  assert.deepEqual([body.dev, body.ex, body.ph, body.auth], [dev, `${n}1`, '7701110001', undefined]);
+  assert.equal((await rpc('time')).schema, 3);
 });
 
 test('linking: same account id and code on both servers, delete account', async () => {

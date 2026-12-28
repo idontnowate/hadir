@@ -1,6 +1,16 @@
 /*
- * صندوق إرسال صفحة الطالب: يحفظ كل مسح في الهاتف (IndexedDB) ثم يرسله إلى الخادم ويجلب رد جهاز الأستاذ.
+ * صندوق إرسال صفحة الطالب: يحفظ حساب الطالب وكل مسح في الهاتف (IndexedDB)، ثم يرسل المسح إلى الخادم ويجلب رد جهاز الأستاذ.
  * يُستخدم في الصفحة وفي عامل الخدمة (لإرسال التسجيلات المحفوظة في الخلفية عند عودة الاتصال).
+ *
+ * The account on this phone (meta 'account'); the server has the last word about it:
+ *   {state: 'open', exam, name, since}        signed in: the server opened the account for this phone (meta 'phone')
+ *   {state: 'saved', exam, code}              typed without a connection: the server has not seen it yet
+ *   {state: 'wait', why, until, exam?, code?} nobody can sign in before `until` (this phone's clock). With a code the page
+ *                                             signs in by itself then. why: PHONE_WAIT, ACCOUNT_WAIT or ACCOUNT_OPEN
+ *   {state: 'out', why?, exam?, name?}        nobody is signed in. why: what the sign-in screen tells the student
+ * The states of a saved scan: queued (not sent), sending, sent (the teacher's page has not answered yet), held (this teacher
+ * needs another personal code), and the answer: done, pending (the teacher decides later) or failed. ex: the exam number of
+ * the account it was scanned with; without it the scan belongs to the student who signs in next.
  */
 (function (root) {
   'use strict';
@@ -13,9 +23,9 @@
     BAD_REQUEST: 'رمز غير صالح. امسح الرمز الظاهر على شاشة الأستاذ',
     NOT_FOUND: 'لم يعد هذا التسجيل موجوداً على الخادم. امسح رمز الحضور مرة أخرى',
     OLD: 'مضى وقت طويل على هذا التسجيل دون رد من جهاز الأستاذ',
-    // one phone per student: this phone, or this account, was used for attendance before
-    DEVICE_LOCKED: 'هذا الهاتف مرتبط بحساب {name} لأنه سجّل حضوره منه، ولا يمكن استخدامه لحساب طالب آخر. إذا كان الهاتف لك فراجع الأستاذ.',
-    ACCOUNT_BOUND: 'هذا الحساب مرتبط بهاتف آخر سُجّل الحضور منه. إذا كان هذا هاتفك نفسه فافتح الصفحة من المكان الذي سجّلت منه أول مرة (المتصفح نفسه أو أيقونة «حاضر»). وإذا غيّرت هاتفك أو مُسحت بياناته فاطلب من أستاذك السماح بهاتف جديد.',
+    OLD_TEACHER: 'صفحة الأستاذ مفتوحة بإصدار قديم لا يعرف الرموز الشخصية. اطلب منه أن يضغط «تحديث الآن» في صفحته، ثم امسح الرمز مرة أخرى.',
+    NOT_LISTED: 'رقمك الامتحاني غير موجود في قائمة {teacher}. راجع الأستاذ ليضيفك إلى شعبتك.',
+    OTHER_ACCOUNT: 'مُسح هذا الرمز من حساب طالب آخر على هذا الهاتف، فلم يُرسل.',
   };
   var dbPromise = null;
 
@@ -26,8 +36,13 @@
     return e;
   }
 
+  /** "د. علي (رياضيات)" */
+  function teacherName(d) {
+    return d && d.teacher ? d.teacher + (d.subject ? ' (' + d.subject + ')' : '') : 'الأستاذ';
+  }
+
   function errorText(e) {
-    return (SUBMIT_ERRORS[e.code] || 'تعذّر إرسال التسجيل').replace('{name}', (e.data && e.data.name) || 'طالب آخر');
+    return (SUBMIT_ERRORS[e.code] || 'تعذّر إرسال التسجيل').replace('{teacher}', teacherName(e.data));
   }
 
   function openDb() {
@@ -125,20 +140,14 @@
       .replace(/[\u06F0-\u06F9]/g, function (d) { return String(d.charCodeAt(0) - 0x06F0); });
   }
 
-  /** The exam number as typed, cleaned: Latin digits, no spaces or invisible marks (the teacher compares it the same way). */
-  function cleanExam(s) {
+  /** The exam number or the personal code as typed, cleaned: Latin digits, no spaces or invisible marks. */
+  function clean(s) {
     return latinDigits(s).replace(/[\s\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '').slice(0, 40);
   }
 
   /** The form exam numbers are compared in (the same rule as examKey in js/core/arabic.js). */
   function examKey(s) {
-    return cleanExam(s).replace(/[-_/\\.]/g, '').toLowerCase();
-  }
-
-  /** The last 10 digits of a phone number: 07701234567, 7701234567 and +964 770 123 4567 are the same number. */
-  function phoneKey(s) {
-    var d = latinDigits(s).replace(/\D/g, '');
-    return d.length >= 7 ? d.slice(-10) : '';
+    return clean(s).replace(/[-_/\\.]/g, '').toLowerCase();
   }
 
   function looksLikeHadir(text) {
@@ -179,53 +188,111 @@
       .then(function (v) { clearTimeout(timer); return v; }, function (e) { clearTimeout(timer); throw e; });
   }
 
+  // ---------------------------------------------------------------- the account
+
+  function opened(r) {
+    if (!r.ok || !r.exam) throw err('SERVER');
+    return { state: 'open', exam: String(r.exam), name: String(r.name || ''), since: r.since };
+  }
+
   /**
-   * Send a scan. `queued` = not sent at the moment of scanning (checked against the time the code was shown).
-   * The exam number and phone are those the student was signed in with when scanning (it.ex, it.ph), or now (ctx).
+   * Sign in on this phone with an exam number and a personal code. `who.teacher` (the code in the teacher's QR) asks that
+   * teacher only: a student has a code from each one. Resolves the account to save. Rejects with a connection problem
+   * (RETRY), or with the reason of the refusal: see refused().
    */
-  function submitScan(cfg, it, ctx, queued) {
+  function signIn(cfg, phone, who) {
+    var params = { p_exam: clean(who.exam), p_code: clean(who.code), p_dev: phone };
+    if (who.teacher) params.p_teacher = who.teacher;
+    return rpc(cfg, 'student_login', params, 12000).then(opened, function (e) {
+      if (e.code !== 'PHONE_OTHER') throw e;
+      // another student is signed in here: a scan that waited for this sign-in must not go out with that account
+      return allItems().then(function (list) {
+        return Promise.all(list.filter(function (i) { return i.status === 'queued' && !i.ex; }).map(function (i) { return delItem(i.id); }));
+      }).then(function () { throw e; });
+    });
+  }
+
+  /** The account to save when the server refused `who`: wait for some minutes, or type again. */
+  function refused(e, who) {
+    if (e.data.wait > 0) return { state: 'wait', why: e.code, until: Date.now() + e.data.wait * 1000, exam: who.exam, code: who.code };
+    return { state: 'out', why: e.code, exam: who.exam, name: e.data.name };
+  }
+
+  /** Milliseconds left of the waiting. Much more than 15 minutes: the phone's clock was changed, so ask the server again. */
+  function waitLeft(acc) {
+    var ms = acc.until - Date.now();
+    return ms > 0 && ms < 17 * 60000 ? ms : 0;
+  }
+
+  /** The saved account after the server told who is signed in on this phone (hadir_student_state). */
+  function fromState(r, acc) {
+    if (r.ok) return opened(r);
+    if (r.wait > 0) return Object.assign({ state: 'wait', why: 'PHONE_WAIT', until: Date.now() + r.wait * 1000 }, acc && acc.code ? { exam: acc.exam, code: acc.code } : {});
+    if (acc && acc.state === 'open') return { state: 'out', why: 'CLOSED', exam: acc.exam };
+    if (acc && acc.state === 'wait' && !acc.code) return { state: 'out' }; // the waiting is over
+    return acc;
+  }
+
+  /**
+   * Ask the server about the account on this phone. An account that was typed without a connection, or whose waiting is
+   * over, is signed in now. Resolves the saved account; rejects when there is no answer (RETRY).
+   */
+  function refreshAccount(cfg, phone) {
+    return getMeta('account').then(function (acc) {
+      var state = function () {
+        return rpc(cfg, 'student_state', { p_dev: phone }, 10000).then(function (r) { return fromState(r, acc); });
+      };
+      var typed = acc && acc.code && !(acc.state === 'wait' && waitLeft(acc));
+      return (typed ? signIn(cfg, phone, acc).catch(function (e) {
+        if (RETRY[e.code]) throw e;
+        return e.code === 'PHONE_OTHER' ? state() : refused(e, acc); // another student is signed in here: show that account
+      }) : state()).then(function (next) {
+        return changeMeta('account', function (now) {
+          return next && JSON.stringify(now) === JSON.stringify(acc) ? next : undefined; // changed meanwhile, in another tab
+        });
+      });
+    });
+  }
+
+  /** Close the account on this phone. Nobody can sign in on it for a while, and nobody can open the account elsewhere. */
+  function signOut(cfg, phone) {
+    return rpc(cfg, 'student_logout', { p_dev: phone }, 12000).then(function (r) {
+      var acc = fromState(r, null) || { state: 'out' };
+      return setMeta('account', acc).then(function () { return acc; });
+    });
+  }
+
+  // ---------------------------------------------------------------- scans
+
+  /** Send a scan. `queued` = not sent at the moment of scanning (checked against the time the code was shown). */
+  function submitScan(cfg, it, phone, queued) {
     var now = Date.now();
-    var body = { step: it.step, tok: it.tok, dev: ctx.dev, queued: !!queued, scannedAt: it.scannedAt, sentAt: now };
-    if (!it.ex && ctx.ex) { // saved before signing in
-      it.ex = ctx.ex;
-      it.ph = ctx.ph;
-    }
-    if (it.ex) body.ex = String(it.ex).slice(0, 40);
-    if (it.ph) body.ph = String(it.ph).slice(0, 20);
-    return rpc(cfg, 'submit', { p_code: it.acct, p_sid: it.sid, p_kind: 'scan', p_body: body, p_device: ctx.dev }).then(function (r) {
+    var body = { v: 3, step: it.step, tok: it.tok, queued: !!queued, scannedAt: it.scannedAt, sentAt: now };
+    return rpc(cfg, 'submit', { p_code: it.acct, p_sid: it.sid, p_kind: 'scan', p_body: body, p_device: phone }).then(function (r) {
       it.scanId = r.id;
       it.receipt = r.receipt;
       it.sentAt = now;
       it.queuedSend = !!queued;
+      it.v = body.v;
       it.status = 'sent';
+      delete it.need;
       return it;
     });
   }
 
-  /**
-   * Sign in with the exam number and phone of the deanship list. Resolves {ok, name, exam, phoneListed, bound, releasedAt,
-   * now}: bound tells whether this phone (dev) is linked to this student since an earlier attendance, releasedAt when a
-   * teacher allowed the student a new phone instead of it. Rejects with code NO_EXAM, BAD_PHONE, BAD_INPUT, RATE,
-   * DEVICE_LOCKED (another student's phone), ACCOUNT_BOUND (the account is linked to another phone), or a connection
-   * problem (OFFLINE, SERVER, NO_SCHEMA).
-   */
-  function studentLogin(cfg, exam, phone, dev) {
-    var ask = function (more) {
-      return rpc(cfg, 'student_login', Object.assign({ p_exam: cleanExam(exam), p_phone: phoneKey(phone) }, more), 12000);
-    };
-    return ask({ p_dev: dev }).catch(function (e) {
-      if (e.code !== 'NO_SCHEMA') throw e;
-      return ask({}); // a database from before the phone lock does not know p_dev
-    }).then(function (r) {
-      if (!r.ok) throw err('SERVER');
-      return r;
-    });
+  /** This teacher's list has another personal code for the student: keep the scan until it is typed. */
+  function needCode(it, e) {
+    it.status = 'held';
+    it.need = { name: e.data.teacher || '', subject: e.data.subject || '' };
   }
 
   /** The teacher's answer, or null while it has not decided yet. */
   function fetchResult(cfg, it) {
     return rpc(cfg, 'result', { p_id: it.scanId, p_receipt: it.receipt }, 10000).then(function (r) {
-      return r.done ? r.result : null;
+      if (!r.done) return null;
+      // the server wrote the account into the scan, so only a teacher's page from before the personal codes misses it
+      if (it.v && r.result && r.result.code === 'LOGIN_REQUIRED') return Object.assign(r.result, { code: 'OLD_TEACHER', message: SUBMIT_ERRORS.OLD_TEACHER });
+      return r.result;
     });
   }
 
@@ -237,7 +304,8 @@
 
   /** Record the teacher's answer on the item. */
   function applyResult(it, res) {
-    var o = outcome(res);
+    // sent by the page from before the personal codes: the scan goes out again after the sign-in
+    var o = !it.v && res && res.code === 'LOGIN_REQUIRED' ? 'retry' : outcome(res);
     it.attempts = (it.attempts || 0) + 1;
     it.lastTryAt = Date.now();
     if (res && res.subject) {
@@ -261,19 +329,6 @@
     return o;
   }
 
-  /**
-   * Once attendance is accepted from this phone the account stays on it (login.lockedAt): no sign-out and no other account,
-   * also after closing the page. `bound` false: the teacher does not link students to phones, or has not approved yet.
-   * Resolves the saved sign-in.
-   */
-  function keepLogin(it, res) {
-    var keep = !!res && !!res.ok && (res.bound === undefined ? outcome(res) === 'done' : res.bound === true);
-    return changeMeta('login', function (login) {
-      if (!keep || !login || !login.exam || !it.ex || examKey(it.ex) !== examKey(login.exam)) return undefined;
-      return Object.assign({}, login, { lockedAt: login.lockedAt || Date.now(), seenAt: Date.now(), problem: null });
-    });
-  }
-
   function withLock(fn) {
     var locks = root.navigator && root.navigator.locks;
     if (locks && locks.request) return locks.request('hadir-outbox', fn);
@@ -283,35 +338,51 @@
   /** Send every saved scan and collect the answers that arrived. */
   function flush() {
     return withLock(function () {
-      return Promise.all([getMeta('cfg'), getMeta('dev'), getMeta('login'), allItems()]).then(function (v) {
+      return Promise.all([getMeta('cfg'), getMeta('phone'), getMeta('account'), allItems()]).then(function (v) {
         var cfg = v[0];
-        var dev = v[1];
-        var login = v[2];
+        var phone = v[1];
+        var account = v[2];
         var items = v[3];
-        var out = { changed: [], offline: false, queued: 0, sending: 0, results: [] };
-        if (!cfg || !dev) return out;
-        var who = login && login.exam ? { ex: cleanExam(login.exam), ph: phoneKey(login.phone) } : null;
+        // later: the account can be opened, and the saved scans sent, only when a waiting is over
+        var out = { changed: [], account: false, offline: false, later: false, queued: 0, sending: 0, results: [] };
+        if (!cfg || !phone) return out;
         // a scan stays 'sending' only while the page sends it; long after, the page was closed meanwhile
         var stale = Date.now() - 90000;
-        // a scan saved before signing in waits for the sign-in
-        var queued = items.filter(function (i) { return (i.status === 'queued' || (i.status === 'sending' && (i.scannedAt || 0) < stale)) && (i.ex || who); }).reverse();
+        var queued = items.filter(function (i) { return i.status === 'queued' || (i.status === 'sending' && (i.scannedAt || 0) < stale); }).reverse();
         out.sending = items.filter(function (i) { return i.status === 'sending' && (i.scannedAt || 0) >= stale; }).length;
         var sent = items.filter(function (i) { return i.status === 'sent'; });
 
+        function askAccount() {
+          return refreshAccount(cfg, phone).then(function (a) { account = a; out.account = true; }, function () { out.offline = true; });
+        }
+
+        function change(it) {
+          out.changed.push(it.id);
+          return putItem(it);
+        }
+
         function sendNext(k) {
-          if (k >= queued.length) return Promise.resolve();
+          if (out.offline || k >= queued.length || !account || account.state !== 'open') return Promise.resolve();
           var it = queued[k];
-          return submitScan(cfg, it, { dev: dev, ex: who && who.ex, ph: who && who.ph }, true).then(function () {
-            out.changed.push(it.id);
-            sent.push(it);
-            return putItem(it).then(function () { return sendNext(k + 1); });
-          }, function (e) {
-            if (RETRY[e.code]) { out.offline = true; return null; }
+          var next = function () { return sendNext(k + 1); };
+          var fail = function (e) {
             it.status = 'failed';
             it.code = e.code;
             it.message = errorText(e);
-            out.changed.push(it.id);
-            return putItem(it).then(function () { return sendNext(k + 1); });
+            return change(it).then(next);
+          };
+          var me = examKey(account.exam);
+          if (it.ex && it.ex !== me) return fail(err('OTHER_ACCOUNT'));
+          it.ex = me;
+          return submitScan(cfg, it, phone, true).then(function () {
+            sent.push(it);
+            return change(it).then(next);
+          }, function (e) {
+            if (RETRY[e.code]) { out.offline = true; return null; }
+            if (e.code === 'LOGIN_REQUIRED') return askAccount(); // closed: the scan waits for the next sign-in
+            if (e.code !== 'NEED_CODE') return fail(e);
+            needCode(it, e);
+            return change(it).then(next);
           });
         }
 
@@ -329,7 +400,7 @@
             var o = applyResult(it, res);
             out.changed.push(it.id);
             out.results.push({ id: it.id, outcome: o });
-            return putItem(it).then(function () { return keepLogin(it, res); }).then(function () { return checkNext(k + 1); });
+            return putItem(it).then(function () { return checkNext(k + 1); });
           }, function (e) {
             if (e.code === 'NOT_FOUND') {
               it.status = 'failed';
@@ -343,12 +414,15 @@
           });
         }
 
-        return sendNext(0)
+        // the account was typed without a connection, or its waiting is over: sign in first
+        return (queued.length && account && account.code ? askAccount() : Promise.resolve())
+          .then(function () { return sendNext(0); })
           .then(function () { return checkNext(0); })
           .then(allItems)
           .then(function (list) {
             out.queued = list.filter(function (i) { return i.status === 'queued'; }).length;
             out.waiting = list.filter(function (i) { return i.status === 'sent'; }).length;
+            out.later = out.queued > 0 && !!account && account.state === 'wait' && !!account.code;
             return trim(list);
           })
           .then(function () { return out; });
@@ -372,12 +446,16 @@
     looksLikeHadir: looksLikeHadir,
     configFrom: configFrom,
     rpc: rpc,
+    signIn: signIn,
+    refused: refused,
+    refreshAccount: refreshAccount,
+    signOut: signOut,
+    waitLeft: waitLeft,
     submitScan: submitScan,
-    studentLogin: studentLogin,
-    cleanExam: cleanExam,
+    needCode: needCode,
+    teacherName: teacherName,
+    clean: clean,
     examKey: examKey,
-    phoneKey: phoneKey,
-    keepLogin: keepLogin,
     fetchResult: fetchResult,
     applyResult: applyResult,
     outcome: outcome,

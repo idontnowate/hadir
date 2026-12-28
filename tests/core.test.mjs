@@ -6,8 +6,9 @@ import { createHash, createHmac } from 'node:crypto';
 import { sha256, hmacSha256, toHex, hexToBytes } from '../site/js/core/sha256.js';
 import { tokenFor, verifyToken, stepAt, parseCode, extractCode, buildUrl } from '../site/js/core/tokens.js';
 import { normalizeName, examKey, phoneKey } from '../site/js/core/arabic.js';
-import { TeacherData, mergeDoc } from '../site/js/core/model.js';
+import { TeacherData, mergeDoc, cleanCode, firstCode } from '../site/js/core/model.js';
 import { Evaluator } from '../site/js/core/evaluator.js';
+import { rowsToStudents, parseText } from '../site/js/xlsx.js';
 import { stableStringify } from '../site/js/core/util.js';
 
 test('sha256 and hmac match node:crypto', () => {
@@ -54,13 +55,10 @@ const LIST = [
   { name: 'محمد جاسم محمد', studentNo: '1003', phone: '07701110003' },
   { name: 'سارة محمد علي', studentNo: '1004', phone: '' }, // the deanship list had no phone for her
 ];
-/** What a signed-in student's phone sends with each scan. */
-const who = (name) => { const s = LIST.find((x) => x.name === name); return { ex: s.studentNo, ph: phoneKey(s.phone) }; };
-
 function setup(settings = {}) {
   let now = 10_000_000;
   const clock = { get: () => now, set: (t) => { now = t; }, add: (ms) => { now += ms; } };
-  const td = new TeacherData({ clock: clock.get });
+  const td = new TeacherData({ clock: clock.get, codeKey: 'teacher-1' });
   td.setProfile({ displayName: 'د. علي', subject: 'الرياضيات' });
   td.updateSettings(settings);
   const sec = td.addSection('morning');
@@ -72,138 +70,62 @@ function setup(settings = {}) {
     const step = body.step ?? stepAt(ses, now);
     return ev.handle({ kind: 'scan', sid: ses.id, ch: 'web', receivedAt: now, ...extra, body: { step, tok: tokenFor(ses, step), ...body } });
   };
-  return { td, ev, sec, ses, clock, scan, events, student: (name) => td.studentsOf(sec.id).find((s) => s.name === name) };
+  const student = (name) => td.studentsOf(sec.id).find((s) => s.name === name);
+  /** What the server writes on a scan: the account that is open on the phone, and since when. */
+  const who = (name, at = ses.startedAt - 60_000) => { const s = student(name); return { auth: { ex: examKey(s.studentNo), code: s.code, at } }; };
+  return { td, ev, sec, ses, clock, scan, events, student, who };
 }
 
-test('a signed-in student is marked present and the phone is linked', () => {
+test('a signed-in student is marked present, once per phone and lecture', () => {
   const t = setup();
-  const r = t.scan({ dev: 'phoneA', ...who('أحمد علي حسين') });
+  const r = t.scan({ dev: 'phoneA', ...t.who('أحمد علي حسين') });
   assert.equal(r.ok, true);
   assert.equal(r.result, 'present');
   assert.equal(r.student.name, 'أحمد علي حسين');
+  assert.equal(r.student.id, undefined, 'the phone does not need the id');
   assert.equal(r.subject, 'الرياضيات');
-  assert.equal(t.student('أحمد علي حسين').devices.web.id, 'phoneA');
   assert.equal(t.events.length, 1);
   t.clock.add(3000);
-  assert.equal(t.scan({ dev: 'phoneA', ...who('أحمد علي حسين') }).result, 'already');
-  // the same exam number and phone from another phone: the account is linked to the first one
-  assert.equal(t.scan({ dev: 'phoneB', ...who('أحمد علي حسين') }).code, 'BOUND_OTHER');
-  // a phone linked to one student cannot sign in as another
-  assert.equal(t.scan({ dev: 'phoneA', ...who('زينب كريم عبد الله') }).code, 'DEVICE_BOUND_OTHER');
-  // one phone cannot mark a second student in the same lecture, even after its link is removed
-  t.td.resetDevice(t.student('أحمد علي حسين').id);
-  assert.equal(t.scan({ dev: 'phoneA', ...who('زينب كريم عبد الله') }).code, 'DEVICE_USED');
+  assert.equal(t.scan({ dev: 'phoneA', ...t.who('أحمد علي حسين') }).result, 'already');
+  // the student signed out and somebody else signed in on the same phone: not in the same lecture
+  assert.equal(t.scan({ dev: 'phoneA', ...t.who('زينب كريم عبد الله') }).code, 'DEVICE_USED');
+  assert.equal(t.scan({ dev: 'phoneB', ...t.who('زينب كريم عبد الله') }).result, 'present');
 });
 
-test('the answer tells the phone whether it is linked now (no sign-out from then on)', () => {
+test('the exam number and the personal code must match the list of the section', () => {
   const t = setup();
-  assert.equal(t.scan({ dev: 'phoneA', ...who('أحمد علي حسين') }).bound, true);
-  assert.equal(t.scan({ dev: 'phoneA', ...who('أحمد علي حسين') }).bound, true, 'scanning again');
-  // marked by hand before scanning: nothing was registered from the phone
-  t.td.markManual(t.ses.id, t.student('محمد جاسم محمد').id, 'present', t.clock.get());
-  const r = t.scan({ dev: 'phoneC', ...who('محمد جاسم محمد') });
-  assert.equal(r.result, 'already');
-  assert.equal(r.bound, false);
-  // waiting for the teacher because of a shared address: not linked yet
-  assert.equal(t.scan({ dev: 'L1', ...who('زينب كريم عبد الله') }, { ch: 'lan', ip: '10.0.0.5' }).bound, true);
-  const p = t.scan({ dev: 'L2', ...who('سارة محمد علي') }, { ch: 'lan', ip: '10.0.0.5' });
-  assert.equal(p.result, 'pending');
-  assert.equal(p.bound, false);
-  // the teacher turned the setting off: students may sign out
-  const off = setup({ deviceBinding: false });
-  assert.equal(off.scan({ dev: 'phoneA', ...who('أحمد علي حسين') }).bound, false);
-});
-
-test('a student in two sections keeps one phone for both, and the teacher releases both at once', () => {
-  const t = setup();
-  const lab = t.td.addSection('evening');
-  t.td.addStudents(lab.id, [
-    { name: 'أحمد علي حسين', studentNo: '1001', phone: '7701110001' }, // the same student
-    { name: 'هدى صباح نوري', studentNo: '1002', phone: '07709990002' }, // another student with a number used in the first section
-  ]);
-  const labScan = (dev, ex, ph) => {
-    const step = stepAt(labSes, t.clock.get());
-    return t.ev.handle({ kind: 'scan', sid: labSes.id, ch: 'web', receivedAt: t.clock.get(), body: { step, tok: tokenFor(labSes, step), dev, ex, ph: phoneKey(ph) } });
-  };
-  assert.equal(t.scan({ dev: 'phoneA', ...who('أحمد علي حسين') }).result, 'present');
-  assert.equal(t.scan({ dev: 'phoneB', ...who('زينب كريم عبد الله') }).result, 'present');
-  t.td.endSession(t.ses.id, t.clock.get());
-  const labSes = t.td.startSession(lab.id, 'SESS0000LB', t.clock.get());
-  assert.equal(labScan('phoneX', '1001', '07701110001').code, 'BOUND_OTHER', 'the link of the first section counts here too');
-  assert.equal(labScan('phoneA', '1001', '07701110001').result, 'present');
-  assert.equal(labScan('phoneB', '1002', '07709990002').code, 'DEVICE_BOUND_OTHER', 'the same number, but not the same student');
-  // a new phone: one release clears the link in both sections and remembers it
-  t.clock.add(60_000);
-  const first = t.student('أحمد علي حسين');
-  t.td.takeTouched();
-  t.td.resetDevice(first.id);
-  assert.equal(t.td.takeTouched().length, 2);
-  const [a, b] = t.td.entriesOf(first);
-  assert.deepEqual([a.devices, b.devices], [{}, {}]);
-  assert.equal(a.released.web.id, 'phoneA');
-  assert.equal(a.released.at, t.clock.get());
-  assert.deepEqual(a.released, b.released);
-  // a scan that reached the server just before the release is newer than it
-  assert.equal(t.td.getRecord(labSes.id, b.id).status, 'present');
-  t.td.removeRecord(labSes.id, b.id);
-  t.clock.add(-5000);
-  assert.equal(labScan('phoneN', '1001', '07701110001').bound, true);
-  assert.ok(b.devices.web.at > b.released.at);
-  // the record of what was released is kept in backups
-  const copy = new TeacherData({ clock: t.clock.get });
-  copy.replaceAll(JSON.parse(JSON.stringify(t.td.exportData())));
-  assert.equal(copy.getStudent(b.id).released.web.id, 'phoneA');
-  assert.equal(copy.getStudent(b.id).devices.web.id, 'phoneN');
-});
-
-test('hall network: a new address of the teacher PC does not lock students out', () => {
-  const t = setup({ webIpCheck: false });
-  const at = (host, dev, name) => t.scan({ dev, host, ...who(name) }, { ch: 'lan' });
-  assert.equal(at('192.168.1.5:7676', 'L1', 'أحمد علي حسين').result, 'present');
-  assert.equal(t.student('أحمد علي حسين').devices.lan.host, '192.168.1.5:7676');
-  assert.equal(at('192.168.1.5:7676', 'L9', 'أحمد علي حسين').code, 'BOUND_OTHER');
-  t.td.endSession(t.ses.id, t.clock.get());
-  const next = t.td.startSession(t.sec.id, 'SESS0000NX', t.clock.get());
-  const scan2 = (host, dev, name) => {
-    const step = stepAt(next, t.clock.get());
-    return t.ev.handle({ kind: 'scan', sid: next.id, ch: 'lan', receivedAt: t.clock.get(), body: { step, tok: tokenFor(next, step), dev, host, ...who(name) } });
-  };
-  // the same phone has another id for the new address
-  assert.equal(scan2('192.168.43.7:7676', 'L1b', 'أحمد علي حسين').result, 'present');
-  assert.deepEqual([t.student('أحمد علي حسين').devices.lan.id, t.student('أحمد علي حسين').devices.lan.host], ['L1b', '192.168.43.7:7676']);
-  assert.equal(scan2('192.168.43.7:7676', 'L1b', 'زينب كريم عبد الله').code, 'DEVICE_BOUND_OTHER');
-  // on the website there is one address: what the phone says about it is ignored
-  t.td.bindDevice(t.student('محمد جاسم محمد'), 'web', 'W1', t.clock.get());
-  const step = stepAt(next, t.clock.get());
-  const r = t.ev.handle({ kind: 'scan', sid: next.id, ch: 'web', receivedAt: t.clock.get(), body: { step, tok: tokenFor(next, step), dev: 'W2', host: 'x', ...who('محمد جاسم محمد') } });
-  assert.equal(r.code, 'BOUND_OTHER');
-});
-
-test('exam number and phone must match the section list', () => {
-  const t = setup();
-  // written differently: Arabic digits, +964 and spaces
-  assert.equal(t.scan({ dev: 'p1', ex: '١٠٠٢', ph: phoneKey('+964 770 111 0002') }).result, 'present');
-  assert.equal(t.scan({ dev: 'p2', ex: '1003', ph: phoneKey('07709999999') }).code, 'WRONG_PHONE');
-  assert.equal(t.scan({ dev: 'p2', ex: '1003', ph: '' }).code, 'WRONG_PHONE');
-  assert.equal(t.scan({ dev: 'p3', ex: '9999', ph: phoneKey('07701110003') }).code, 'NOT_LISTED');
-  // listed without a phone: the exam number is enough
-  assert.equal(t.scan({ dev: 'p4', ex: '1004', ph: phoneKey('07805555555') }).result, 'present');
-  // not signed in (a student page from before the sign-in), or a name picked from the old list
-  assert.equal(t.scan({ dev: 'p5', name: 'محمد جاسم محمد' }).code, 'LOGIN_REQUIRED');
+  const sara = t.student('سارة محمد علي');
+  // written differently: Arabic digits, separators
+  assert.equal(t.scan({ dev: 'p1', auth: { ex: '١٠٠٢', code: ` ${t.student('زينب كريم عبد الله').code} ` } }).result, 'present');
+  // what the phone itself says is not a sign-in: a page from before the codes, or a forged one
+  const muhammad = t.student('محمد جاسم محمد');
+  assert.equal(t.scan({ dev: 'p2', ex: '1003', ph: '7701110003', code: muhammad.code }).code, 'LOGIN_REQUIRED');
+  assert.equal(t.scan({ dev: 'p2', auth: { ex: '1003' } }).code, 'LOGIN_REQUIRED');
   assert.equal(t.ev.handle({ kind: 'claim', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ticket: 'x', studentId: 'y', dev: 'p5' } }).code, 'LOGIN_REQUIRED');
-  // a student of another section of this teacher
+  assert.equal(t.scan({ dev: 'p3', auth: { ex: '9999', code: '123456' } }).code, 'NOT_LISTED');
+  // the teacher gave a new code: the phone that is still signed in with the old one has to enter it
+  const old = t.who('سارة محمد علي');
+  t.td.newCode(sara.id);
+  assert.notEqual(sara.code, old.auth.code);
+  assert.equal(t.scan({ dev: 'p4', ...old }).code, 'NEED_CODE');
+  assert.equal(t.scan({ dev: 'p4', ...t.who('سارة محمد علي') }).result, 'present');
+  // a student of another section of this teacher, with a number that this section has too
   const other = t.td.addSection('evening');
-  t.td.addStudents(other.id, [{ name: 'علي كاظم جواد', studentNo: '2001', phone: '07702220001' }]);
-  const r = t.scan({ dev: 'p6', ex: '2001', ph: phoneKey('07702220001') });
-  assert.equal(r.code, 'OTHER_SECTION');
-  assert.match(r.message, /مسائي/);
+  t.td.addStudents(other.id, [{ name: 'علي كاظم جواد', studentNo: '1003', phone: '07702220001' }, { name: 'هدى صباح نوري', studentNo: '2001' }]);
+  const [ali, huda] = t.td.studentsOf(other.id);
+  for (const st of [ali, huda]) {
+    const r = t.scan({ dev: 'p6', auth: { ex: st.studentNo, code: st.code } });
+    assert.equal(r.code, 'OTHER_SECTION');
+    assert.match(r.message, /مسائي/);
+  }
+  assert.equal(t.scan({ dev: 'p7', auth: { ex: '1003', code: muhammad.code } }).result, 'present');
 });
 
 test('expired, forged and unknown codes are refused', () => {
   const t = setup();
   const step = stepAt(t.ses, t.clock.get());
   t.clock.add(20_000);
-  assert.equal(t.scan({ dev: 'p1', ...who('سارة محمد علي'), step }).code, 'EXPIRED');
+  assert.equal(t.scan({ dev: 'p1', ...t.who('سارة محمد علي'), step }).code, 'EXPIRED');
   assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, receivedAt: t.clock.get(), body: { step: 1, tok: 'AAAAAAAAAA', dev: 'p1' } }).code, 'INVALID');
   assert.equal(t.ev.handle({ kind: 'scan', sid: 'NOPE000000', receivedAt: t.clock.get(), body: { step: 1, tok: 'AAAAAAAAAA', dev: 'p1' } }).code, 'UNKNOWN_SESSION');
   assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, receivedAt: t.clock.get(), body: { step: 1 } }).code, 'BAD_REQUEST');
@@ -215,7 +137,7 @@ test('a scan that reached the server before the end still counts when processed 
   const step = stepAt(t.ses, arrived);
   t.clock.add(60_000);
   t.td.endSession(t.ses.id, t.clock.get());
-  const r = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: arrived, body: { step, tok: tokenFor(t.ses, step), dev: 'p9', ...who('محمد جاسم محمد') } });
+  const r = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: arrived, body: { step, tok: tokenFor(t.ses, step), dev: 'p9', ...t.who('محمد جاسم محمد') } });
   assert.equal(r.result, 'present');
 });
 
@@ -243,24 +165,167 @@ test('importing the deanship list again fills in what is missing and adds nobody
   assert.equal(td.getStudent(list[3].id).phone, '07805550000');
 });
 
-test('local network: IP check and separate phone binding per channel', () => {
+// ------------------------------------------------------------------ personal codes
+const copyTo = (from, to) => { for (const k of from.allKeys()) to.applyDoc(k, JSON.parse(JSON.stringify(from.docData(k)))); };
+
+test('every student gets a personal code, and one student has the same code in every section', () => {
+  let now = 30_000_000;
+  const td = new TeacherData({ clock: () => now, codeKey: 'teacher-1' });
+  const morning = td.addSection('morning');
+  const lab = td.addSection('evening');
+  td.addStudents(morning.id, LIST);
+  for (const s of td.studentsOf(morning.id)) {
+    assert.match(s.code, /^[1-9]\d{5}$/);
+    assert.equal(s.code, firstCode('teacher-1', s));
+  }
+  assert.equal(new Set(td.d.students.map((s) => s.code)).size, 4);
+  assert.notEqual(firstCode('teacher-2', td.d.students[0]), td.d.students[0].code, 'only this teacher can work it out');
+  const [ahmad, zainab] = td.studentsOf(morning.id);
+  now += 1000;
+  td.addStudents(lab.id, [
+    { name: 'احمد علي حسين', studentNo: '1001', phone: '7701110001' }, // the same student
+    { name: 'هدى صباح نوري', studentNo: '1002', phone: '07709990002' }, // another student with a number used in the first section
+  ]);
+  const [ahmad2, huda] = td.studentsOf(lab.id);
+  assert.equal(ahmad2.code, ahmad.code);
+  assert.notEqual(huda.code, zainab.code);
+  // a new code goes to both entries, and to nobody else
+  const before = zainab.code;
+  td.takeTouched();
+  td.newCode(ahmad2.id);
+  assert.match(ahmad.code, /^[1-9]\d{5}$/);
+  assert.equal(ahmad2.code, ahmad.code);
+  assert.deepEqual(td.takeTouched().sort(), [`stu:${ahmad.id}`, `stu:${ahmad2.id}`].sort());
+  assert.equal(zainab.code, before);
+  // correcting the exam number of an entry makes it the same student: one code
+  const wrong = td.addStudents(lab.id, [{ name: 'محمد جاسم محمد', studentNo: '1033', phone: '07701110003' }]).added[0];
+  const muhammad = td.studentsOf(morning.id)[2];
+  assert.notEqual(wrong.code, muhammad.code);
+  td.updateStudent(wrong.id, { studentNo: '1003' });
+  assert.equal(wrong.code, muhammad.code);
+  assert.equal(td.ensureCodes(), 0, 'nothing left to do');
+  // the list is deleted and added again: the codes that were handed out stay right
+  const given = td.studentsOf(lab.id).map((s) => [s.studentNo, s.code]).filter(([no]) => no !== '1001');
+  td.deleteSection(lab.id);
+  const again = td.addSection('evening');
+  td.addStudents(again.id, [{ name: 'محمد جاسم محمد', studentNo: '1003', phone: '07701110003' }, { name: 'هدى صباح نورى', studentNo: '1002', phone: '07709990002' }]);
+  assert.deepEqual(td.studentsOf(again.id).map((s) => [s.studentNo, s.code]).sort(), given.sort());
+});
+
+test('devices of one teacher agree on the codes, whatever they do before synchronising', () => {
+  let now = 40_000_000;
+  const mk = () => new TeacherData({ clock: () => now, codeKey: 'teacher-1' });
+  const a = mk();
+  const sec = a.addSection('morning');
+  const lab = a.addSection('evening');
+  a.addStudents(sec.id, LIST);
+  a.addStudents(lab.id, [LIST[0]]);
+  // lists from before the codes, on two devices
+  for (const s of a.d.students) { delete s.code; delete s.cu; }
+  const b = mk();
+  copyTo(a, b);
+  assert.equal(a.ensureCodes(), 5);
+  assert.equal(b.ensureCodes(), 5);
+  for (const k of a.allKeys()) assert.equal(stableStringify(a.docData(k)), stableStringify(b.docData(k)));
+  // A gives a new code; B (not synchronised) corrects the phone number later: both changes stay
+  const [ahmad] = a.studentsOf(sec.id);
+  now += 1000;
+  a.newCode(ahmad.id);
+  now += 1000;
+  b.updateStudent(ahmad.id, { phone: '07800000001' });
+  const merge = (x, y) => { for (const k of new Set([...x.allKeys(), ...y.allKeys()])) x.applyDoc(k, mergeDoc(k, x.docData(k), JSON.parse(JSON.stringify(y.docData(k))))); };
+  const key = `stu:${ahmad.id}`;
+  assert.equal(stableStringify(mergeDoc(key, a.docData(key), b.docData(key))), stableStringify(mergeDoc(key, b.docData(key), a.docData(key))));
+  const newest = ahmad.code;
+  merge(b, a);
+  merge(a, b);
+  for (const td of [a, b]) {
+    td.ensureCodes();
+    assert.equal(td.getStudent(ahmad.id).code, newest);
+    assert.equal(td.getStudent(ahmad.id).phone, '07800000001');
+    assert.deepEqual([...new Set(td.d.students.filter((s) => s.studentNo === '1001').map((s) => s.code))], [newest]);
+  }
+  for (const k of a.allKeys()) assert.equal(stableStringify(a.docData(k)), stableStringify(b.docData(k)));
+  // an older page (no codes) saves the student without the code: the code comes back, with the older page's change
+  const old = { ...a.docData(key), name: 'أحمد علي حسن', u: now + 5000 };
+  delete old.code;
+  delete old.cu;
+  const m = mergeDoc(key, a.docData(key), old);
+  assert.equal(m.code, newest);
+  assert.equal(m.name, 'أحمد علي حسن');
+  assert.ok(m.u > old.u, 'the older page takes the result');
+  assert.equal(stableStringify(mergeDoc(key, m, old)), stableStringify(m));
+  assert.equal(stableStringify(mergeDoc(key, old, m)), stableStringify(m));
+  // a deleted student stays deleted
+  assert.ok(mergeDoc(key, a.docData(key), { id: ahmad.id, del: 1, u: now + 9000 }).del);
+});
+
+test('codes that come with the list are used, and backups keep the codes', () => {
+  let now = 45_000_000;
+  const td = new TeacherData({ clock: () => now, codeKey: 'teacher-1' });
+  const sec = td.addSection('morning');
+  const lab = td.addSection('evening');
+  td.addStudents(sec.id, LIST);
+  td.addStudents(lab.id, [LIST[0]]);
+  const zainab = td.studentsOf(sec.id)[1];
+  const generated = zainab.code;
+  now += 1000;
+  const r = td.addStudents(sec.id, [{ ...LIST[0], code: 'Ab-12 34' }, { ...LIST[1], code: '12' }, { name: 'مريم سعد جبار', studentNo: '1005', code: '٠٠٤٥٦٧' }]);
+  assert.equal(r.updated.length, 1);
+  assert.equal(r.added[0].code, '004567');
+  assert.equal(zainab.code, generated, 'too short to be a code');
+  assert.deepEqual(td.d.students.filter((s) => s.studentNo === '1001').map((s) => s.code), ['Ab1234', 'Ab1234']);
+  // the same list again, with and without the codes: nothing changes
+  assert.equal(td.addStudents(sec.id, [{ ...LIST[0], code: 'AB1234' }, LIST[0]]).updated.length, 0);
+  assert.equal(cleanCode('  1 2 3 '), '');
+  assert.equal(cleanCode('9'.repeat(30)), '');
+  // a backup on another PC, then a backup from before the codes
+  const backup = JSON.parse(JSON.stringify(td.exportData()));
+  const other = new TeacherData({ clock: () => now, codeKey: 'teacher-9' });
+  other.replaceAll(backup);
+  for (const s of td.d.students) assert.equal(other.getStudent(s.id).code, s.code);
+  for (const s of backup.students) delete s.code;
+  const same = new TeacherData({ clock: () => now, codeKey: 'teacher-1' });
+  same.replaceAll(backup);
+  assert.equal(same.getStudent(zainab.id).code, generated);
+});
+
+test('the code column of a list is recognised by its heading only', () => {
+  const pick = (...rows) => rowsToStudents(rows);
+  const [a] = pick(['ت', 'اسم الطالب', 'الرقم الامتحاني', 'رقم الهاتف', 'الرمز الشخصي'], ['1', 'أحمد علي حسين', '1001', '7701110001', '482913']);
+  assert.deepEqual(a, { name: 'أحمد علي حسين', studentNo: '1001', phone: '07701110001', code: '482913' });
+  const [b] = pick(['الرقم السري', 'الاسم', 'الرقم'], ['9911', 'أحمد علي حسين', '1001']);
+  assert.deepEqual([b.studentNo, b.code], ['1001', '9911']);
+  const [c] = pick(['الاسم', 'الرقم الامتحاني', 'الرمز'], ['أحمد علي حسين', '1001', '٤٨٢٩١٣']);
+  assert.deepEqual([c.studentNo, c.code], ['1001', '482913']);
+  // the only number of the list is called "code": it is the student's number
+  const [d] = pick(['الاسم', 'كود الطالب'], ['أحمد علي حسين', '20251001']);
+  assert.deepEqual([d.studentNo, d.code], ['20251001', undefined]);
+  // a code that is the same for everybody is not personal ("department code")
+  const dept = pick(['الاسم', 'الرقم الامتحاني', 'رمز القسم'], ['أحمد علي حسين', '1001', '4410'], ['زينب كريم', '1002', '4410'], ['سارة محمد', '1003', '4410']);
+  assert.deepEqual(dept.map((s) => [s.studentNo, s.code]), [['1001', undefined], ['1002', undefined], ['1003', undefined]]);
+  const both = pick(['الاسم', 'الرقم الامتحاني', 'رمز القسم', 'الرمز الشخصي'], ['أحمد علي حسين', '1001', '4410', '482913'], ['زينب كريم', '1002', '4410', '771205']);
+  assert.deepEqual(both.map((s) => s.code), ['482913', '771205']);
+  // no heading: a third number is not taken for a code
+  const [e] = parseText('أحمد علي حسين\t1001\t07701110001\t482913');
+  assert.equal(e.code, undefined);
+  assert.equal(e.studentNo, '1001');
+});
+
+test('local network: a second student from the same address waits for the teacher', () => {
   const t = setup();
-  assert.equal(t.scan({ dev: 'L1', ...who('أحمد علي حسين') }, { ch: 'lan', ip: '192.168.1.20' }).result, 'present');
+  assert.equal(t.scan({ dev: 'L1', ...t.who('أحمد علي حسين') }, { ch: 'lan', ip: '192.168.1.20' }).result, 'present');
   // A second student from the same address waits for the teacher (one phone, two browsers; or a router hiding the phones).
-  assert.equal(t.scan({ dev: 'L2', ...who('زينب كريم عبد الله') }, { ch: 'lan', ip: '192.168.1.20' }).result, 'pending');
+  assert.equal(t.scan({ dev: 'L2', ...t.who('زينب كريم عبد الله') }, { ch: 'lan', ip: '192.168.1.20' }).result, 'pending');
   const zainab = t.student('زينب كريم عبد الله');
   assert.match(t.td.getRecord(t.ses.id, zainab.id).reason, /أحمد علي حسين/);
-  assert.equal(zainab.devices && zainab.devices.lan, undefined, 'a doubtful check-in does not link the phone');
-  assert.equal(t.scan({ dev: 'L2', ...who('زينب كريم عبد الله') }, { ch: 'lan', ip: '192.168.1.20' }).result, 'pending');
-  assert.equal(t.scan({ dev: 'L2', ...who('زينب كريم عبد الله') }, { ch: 'lan', ip: '192.168.1.21' }).result, 'present');
-  const ahmad = t.student('أحمد علي حسين');
-  assert.equal(ahmad.devices.lan.id, 'L1');
-  assert.equal(ahmad.devices.web, undefined);
+  assert.equal(t.scan({ dev: 'L2', ...t.who('زينب كريم عبد الله') }, { ch: 'lan', ip: '192.168.1.20' }).result, 'pending');
+  assert.equal(t.scan({ dev: 'L2', ...t.who('زينب كريم عبد الله') }, { ch: 'lan', ip: '192.168.1.21' }).result, 'present');
   // The same student may also use the website from his phone (a different browser storage).
   t.td.endSession(t.ses.id, t.clock.get());
   const ses2 = t.td.startSession(t.sec.id, 'SESS000003', t.clock.get());
   const step = stepAt(ses2, t.clock.get());
-  const r = t.ev.handle({ kind: 'scan', sid: ses2.id, ch: 'web', receivedAt: t.clock.get(), body: { step, tok: tokenFor(ses2, step), dev: 'W1', ...who('أحمد علي حسين') } });
+  const r = t.ev.handle({ kind: 'scan', sid: ses2.id, ch: 'web', receivedAt: t.clock.get(), body: { step, tok: tokenFor(ses2, step), dev: 'W1', ...t.who('أحمد علي حسين') } });
   assert.equal(r.result, 'present');
 });
 
@@ -271,34 +336,49 @@ test('offline scans: accepted in the lecture, reviewed after it, refused when st
   t.clock.add(90_000);
   // phone clock is 50 s behind the server
   const sentAt = t.clock.get() - 50_000;
-  const body = { step, tok: tokenFor(t.ses, step), dev: 'off1', ...who('سارة محمد علي'), queued: true, scannedAt: scannedAt - 50_000, sentAt };
+  const body = { step, tok: tokenFor(t.ses, step), dev: 'off1', ...t.who('سارة محمد علي'), queued: true, scannedAt: scannedAt - 50_000, sentAt };
   assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body }).result, 'present');
   // impossible timing -> pending
-  const bad = { ...body, dev: 'off2', ...who('محمد جاسم محمد'), scannedAt: scannedAt - 50_000 + 120_000 };
+  const bad = { ...body, dev: 'off2', ...t.who('محمد جاسم محمد'), scannedAt: scannedAt - 50_000 + 120_000 };
   const r2 = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: bad });
   assert.equal(r2.result, 'pending');
   // arrives long after the end -> review (smart)
   t.td.endSession(t.ses.id, t.clock.get());
   t.clock.add(10 * 60_000);
-  const late = { ...body, dev: 'off3', ...who('زينب كريم عبد الله'), sentAt: t.clock.get() - 50_000 };
+  const late = { ...body, dev: 'off3', ...t.who('زينب كريم عبد الله'), sentAt: t.clock.get() - 50_000 };
   const r3 = t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: late });
   assert.equal(r3.result, 'pending');
   assert.equal(t.td.getRecord(t.ses.id, t.student('زينب كريم عبد الله').id).reason, 'وصل بعد انتهاء المحاضرة');
   // policy reject
   t.td.updateSettings({ offlinePolicy: 'reject' });
-  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off4', ...who('أحمد علي حسين') } }).code, 'OFFLINE_REJECTED');
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off4', ...t.who('أحمد علي حسين') } }).code, 'OFFLINE_REJECTED');
+  // signed in on this phone long after the scan: the teacher decides, whatever the policy
+  t.td.updateSettings({ offlinePolicy: 'accept' });
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off4', ...t.who('أحمد علي حسين', t.clock.get()) } }).result, 'pending');
+  assert.match(t.td.getRecord(t.ses.id, t.student('أحمد علي حسين').id).reason, /سجّل الدخول على هذا الهاتف بعد المسح بـ 1[12] دقيقة/);
+  t.td.removeRecord(t.ses.id, t.student('أحمد علي حسين').id);
+  // and when the code was scanned while nobody was allowed to sign in
+  const signedIn = t.who('أحمد علي حسين', scannedAt + 5 * 60_000);
+  const waited = (free) => t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off4', auth: { ...signedIn.auth, free } } });
+  assert.equal(waited(scannedAt + 60_000).result, 'pending');
+  assert.match(t.td.getRecord(t.ses.id, t.student('أحمد علي حسين').id).reason, /أثناء الانتظار 15 دقيقة/);
+  t.td.removeRecord(t.ses.id, t.student('أحمد علي حسين').id);
+  assert.equal(waited(scannedAt - 60_000).result, 'present', 'the waiting was over');
+  t.td.removeRecord(t.ses.id, t.student('أحمد علي حسين').id);
+  assert.equal(waited(undefined).result, 'present');
+  t.td.removeRecord(t.ses.id, t.student('أحمد علي حسين').id);
   t.td.updateSettings({ offlinePolicy: 'smart', offlineMaxHours: 1 });
   t.clock.add(2 * 3_600_000);
-  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off5', ...who('أحمد علي حسين') } }).code, 'OFFLINE_TOO_OLD');
+  assert.equal(t.ev.handle({ kind: 'scan', sid: t.ses.id, ch: 'web', receivedAt: t.clock.get(), body: { ...late, dev: 'off5', ...t.who('أحمد علي حسين') } }).code, 'OFFLINE_TOO_OLD');
 });
 
 test('paused lecture, late marking and manual edits', () => {
   const t = setup({ lateAfterMinutes: 5 });
   t.td.setPaused(t.ses.id, true);
-  assert.equal(t.scan({ dev: 'a', ...who('أحمد علي حسين') }).code, 'PAUSED');
+  assert.equal(t.scan({ dev: 'a', ...t.who('أحمد علي حسين') }).code, 'PAUSED');
   t.td.setPaused(t.ses.id, false);
   t.clock.add(6 * 60_000);
-  assert.equal(t.scan({ dev: 'a', ...who('أحمد علي حسين') }).result, 'late');
+  assert.equal(t.scan({ dev: 'a', ...t.who('أحمد علي حسين') }).result, 'late');
   const sara = t.student('سارة محمد علي');
   t.td.markManual(t.ses.id, sara.id, 'excused', t.clock.get());
   assert.equal(t.td.sessionCounts(t.ses).excused, 1);

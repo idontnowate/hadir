@@ -609,3 +609,50 @@ table.table { width: 100%; border-collapse: separate; border-spacing: 0; }
   /* tables scroll sideways instead of breaking names over several lines */
   .table th, .table td { white-space: nowrap; padding: 9px 10px; }
 }
+
+/* ---------------------------------------------------------------- personal codes */
+.code { letter-spacing: 1.5px; user-select: text; }
+.code-big { margin: 14px 0 4px; padding: 10px 26px; border-radius: 16px; background: var(--primary-50); border: 1px solid var(--primary-100); color: var(--primary); font-size: 38px; font-weight: 900; letter-spacing: 7px; line-height: 1.4; user-select: text; }
+.code-big.fresh { background: var(--ok-bg); border-color: #bbf7d0; color: var(--ok); }
+.rule { display: flex; gap: 12px; padding: 4px 0 12px; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
+.rule > .ic { width: 22px; height: 22px; color: var(--primary); margin-top: 2px; }
+.rule b { display: block; font-size: 14.5px; }
+.rule small { display: block; color: var(--muted); font-size: 12.5px; line-height: 1.7; }
+.pick { display: flex; flex-wrap: wrap; gap: 8px; }
+.pick label { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border: 1px solid var(--border-2); border-radius: 12px; cursor: pointer; font-size: 14px; }
+.pick label.on { border-color: var(--primary); background: var(--primary-50); }
+.pick input { accent-color: var(--primary); width: 16px; height: 16px; margin: 0; }
+.hand-out { display: grid; gap: 10px; }
+.hand-out button { display: flex; align-items: center; gap: 14px; text-align: start; padding: 14px 16px; border: 1px solid var(--border-2); border-radius: 14px; background: #fff; cursor: pointer; }
+.hand-out button:hover { border-color: var(--primary); background: var(--primary-50); }
+.hand-out button:disabled { opacity: .6; cursor: default; }
+.hand-out .ic { width: 28px; height: 28px; color: var(--primary); }
+.hand-out b { display: block; font-size: 15.5px; }
+.hand-out small { display: block; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+
+/* the slips: only the printer sees them */
+#print { display: none; }
+@media print {
+  @page { size: A4 portrait; margin: 9mm 8mm; }
+  html:has(body.printing), body.printing { height: auto; overflow: visible; background: #fff; }
+  body.printing > :not(#print) { display: none !important; }
+  body.printing > #print { display: block; color: #000; font-size: 9.5pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+#print section + section { break-before: page; page-break-before: always; }
+#print header { display: flex; justify-content: space-between; align-items: baseline; padding: 0 1mm 2.5mm; }
+#print header b { font-size: 12pt; }
+#print header span { font-size: 9pt; color: #333; }
+#print table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+#print tr { break-inside: avoid; page-break-inside: avoid; }
+#print td { width: 33.33%; padding: 0; border: .3mm dashed #999; vertical-align: top; }
+#print td.none { border: 0; }
+#print .slip { display: flex; gap: 2mm; align-items: center; min-height: 33mm; padding: 2mm 2.5mm; }
+#print .slip-text { flex: 1; min-width: 0; }
+#print .slip-name { display: block; font-size: 10.5pt; line-height: 1.35; overflow-wrap: anywhere; }
+#print .slip small { font-size: 7.5pt; color: #333; line-height: 1.4; }
+#print .slip-text > small { display: block; margin-bottom: .8mm; }
+#print .slip-text > div { display: flex; align-items: baseline; gap: 1.5mm; line-height: 1.4; }
+#print .slip-text span { font-weight: 700; }
+#print .slip strong { font-size: 14pt; font-weight: 900; letter-spacing: .5mm; }
+#print .slip-qr { width: 17mm; flex: none; text-align: center; }
+#print .slip-qr svg { display: block; width: 17mm; height: 17mm; }

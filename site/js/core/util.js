@@ -19,6 +19,12 @@ export function randomId(len = 12) {
   return out;
 }
 
+/** Random 6 digits; never starts with 0, which Excel would drop. */
+export function randomCode() {
+  const [n] = crypto.getRandomValues(new Uint32Array(1));
+  return String(100000 + (n % 900000));
+}
+
 export function randomHex(bytes = 32) {
   let s = '';
   for (const b of randomBytes(bytes)) s += b.toString(16).padStart(2, '0');

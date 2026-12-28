@@ -5,6 +5,7 @@
 import { TeacherData } from './core/model.js';
 import { Evaluator } from './core/evaluator.js';
 import { stepAt, stepStart, tokenFor, buildUrl } from './core/tokens.js';
+import { examKey } from './core/arabic.js';
 import { AppError, sectionLabel, toInt, randomId, fileSafe, today, sleep, cleanText } from './core/util.js';
 import { Remote, ERRORS, isOffline } from './remote.js';
 import { Syncer } from './sync.js';
@@ -13,7 +14,8 @@ import * as xlsx from './xlsx.js';
 
 const CFG = self.HADIR_CONFIG || {};
 const MODE = CFG.local ? 'local' : 'cloud';
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
+const SCHEMA = 3; // the version of hadir.sql (and server.py) this page needs, as told by the function `time`
 const cloud = CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
 const local = MODE === 'local' ? new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
 const primary = MODE === 'local' ? local : cloud;
@@ -43,6 +45,8 @@ let clockTimer = null;
 let projectorWin = null;
 let projectorWatch = null;
 let pendingRestore = null;
+let schema = null; // of the server; null: not asked yet
+let ready = false; // the teacher's data is on this device
 const listeners = new Map();
 const channel = 'BroadcastChannel' in self ? new BroadcastChannel('hadir-projector') : null;
 
@@ -67,11 +71,6 @@ function publicSession(s) {
   return rest;
 }
 
-function boundInfo(st) {
-  const list = Object.values(st.devices || {}).filter((b) => b && b.id);
-  return { deviceBound: list.length > 0, deviceBoundAt: list.length ? Math.min(...list.map((b) => b.at || 0)) : null };
-}
-
 function studentRow(st, stats) {
   return {
     id: st.id,
@@ -80,14 +79,19 @@ function studentRow(st, stats) {
     phone: st.phone || '',
     notes: st.notes,
     sectionId: st.sectionId,
-    ...boundInfo(st),
+    code: st.code || '',
     createdAt: st.createdAt,
     stats: stats ? stats[st.id] : undefined,
   };
 }
 
+/** The students who still need their personal code: those added after the codes of the section were last handed out. */
+function withoutCode(sec) {
+  return td.studentsOf(sec.id).filter((st) => examKey(st.studentNo) && (!sec.codesAt || st.createdAt > sec.codesAt));
+}
+
 function sectionWithSummary(sec) {
-  return { ...sec, label: sectionLabel(sec), summary: td.sectionSummary(sec.id) };
+  return { ...sec, label: sectionLabel(sec), summary: td.sectionSummary(sec.id), codesDue: withoutCode(sec).length };
 }
 
 function sessionView(ses) {
@@ -132,6 +136,7 @@ function serverInfo() {
     version: VERSION,
     cloudConfigured: !!cloud,
     cloudLinked: !!(session && session.tokens && session.tokens.cloud),
+    outdated: schema !== null && schema < SCHEMA,
     sync: st,
     online: primary ? primary.online !== false : false,
     siteUrl: MODE === 'cloud' ? new URL('./', location.href).href : null,
@@ -217,7 +222,7 @@ function onRecord(evt) {
     sessionId: evt.sessionId,
     studentId: evt.studentId,
     record: evt.record,
-    student: st ? { id: st.id, name: st.name, ...boundInfo(st) } : null,
+    student: st ? { id: st.id, name: st.name } : null,
     counts: ses ? td.sessionCounts(ses) : null,
   });
 }
@@ -343,6 +348,7 @@ async function syncClock() {
     const t0 = Date.now();
     const r = await primary.rpc('time', {}, { timeout: 6000 });
     const t1 = Date.now();
+    schema = Number(r.schema) || 1;
     if (t1 - t0 < 4000 && Number.isFinite(r.now)) {
       offset = Math.round(r.now - (t0 + t1) / 2);
       lsSet(LS.offset, offset);
@@ -362,6 +368,8 @@ async function refreshNet() {
 }
 
 function onRemoteChange(keys) {
+  // students added by a page of an older version have no personal code yet
+  if (ready && keys.some((k) => k.startsWith('stu:')) && td.ensureCodes()) syncer.commit();
   // a lecture from another device arrived: scans waiting for it can be decided now
   if (keys.some((k) => k.startsWith('ses:'))) deferred.clear();
   const wasLive = lastQr ? lastQr.sessionId : null;
@@ -408,6 +416,7 @@ function closeAccount() {
   clearInterval(netTimer);
   clearInterval(clockTimer);
   if (syncer) syncer.close();
+  ready = false;
   td = null;
   syncer = null;
   evaluator = null;
@@ -416,7 +425,7 @@ function closeAccount() {
 
 async function openAccount(acc) {
   closeAccount();
-  const t = new TeacherData({ clock });
+  const t = new TeacherData({ clock, codeKey: acc.id });
   const s = new Syncer({ td: t, accountId: acc.id, onRemoteChange, onStatus, onAuthError });
   await s.open();
   td = t;
@@ -433,6 +442,8 @@ async function openAccount(acc) {
     // first time on this device: bring the data before showing it
     await Promise.race([syncer.kick(), sleep(20000)]);
   }
+  ready = true;
+  td.ensureCodes();
   if (!td.d.profile.displayName) td.d.profile = { displayName: acc.displayName || '', subject: acc.subject || '' };
   // a lecture left open for hours (closed tab, flat battery) is closed at its last activity
   td.closeStaleSessions(clock(), 4 * 3_600_000);
@@ -466,6 +477,15 @@ function download(blob, name) {
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
   return name;
+}
+
+/** The student page's address for the slips; in the hall the address changes and the QR code opens the page anyway. */
+const codesUrl = () => (MODE === 'cloud' ? studentBase().url : null);
+
+function codeSections(ids) {
+  const sections = td.listSections().filter((sec) => (ids || []).includes(sec.id));
+  need(sections.length, 'NO_SECTION', 'الشعبة غير موجودة');
+  return sections;
 }
 
 // ------------------------------------------------------------------ RPC methods
@@ -656,7 +676,6 @@ const METHODS = {
   },
   'students:update': (p) => studentRow(td.updateStudent(p.id, p.patch || {})),
   'students:delete': (p) => td.deleteStudents(p.ids || []),
-  'students:resetDevice': (p) => studentRow(td.resetDevice(p.id)),
   'students:parseText': (p) => xlsx.parseText(String(p.text || '')),
   'students:importFile': async (p) => {
     need(p.file && typeof p.file.arrayBuffer === 'function', 'BAD_INPUT', 'اختر ملفاً');
@@ -671,6 +690,35 @@ const METHODS = {
       student: studentRow(st, td.studentStats(st.sectionId)),
       items: sessions.map((s) => ({ sessionId: s.id, startedAt: s.startedAt, counted: st.createdAt <= (s.endedAt || s.startedAt), record: td.getRecord(s.id, st.id) })),
     };
+  },
+
+  // ---- personal codes
+  'students:newCode': (p) => studentRow(td.newCode(p.id)),
+  'codes:sheet': (p) => {
+    const acc = account();
+    const url = codesUrl();
+    return {
+      subject: acc.subject,
+      teacher: acc.displayName,
+      url,
+      qr: url ? qrSvg(url) : null,
+      sections: codeSections(p.sectionIds).map((sec) => ({
+        id: sec.id,
+        label: sectionLabel(sec),
+        students: (p.onlyNew ? withoutCode(sec) : td.studentsOf(sec.id).filter((st) => examKey(st.studentNo)))
+          .map((st) => ({ id: st.id, name: st.name, studentNo: st.studentNo, code: st.code })),
+      })),
+    };
+  },
+  'codes:export': async (p) => {
+    const sections = codeSections(p.sectionIds);
+    const acc = account();
+    const which = sections.length === 1 ? sectionLabel(sections[0]) : 'كل_الشعب';
+    return download(await xlsx.exportCodes({ td, account: acc, sections, url: codesUrl() }), fileSafe(`رموز_الطلاب_${acc.subject}_${which}_${today()}.xlsx`));
+  },
+  'codes:given': (p) => {
+    for (const sec of codeSections(p.sectionIds)) td.codesGiven(sec.id);
+    return true;
   },
 
   // ---- live attendance

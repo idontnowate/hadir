@@ -3,12 +3,13 @@
  * تُخزَّن كوثائق منفصلة قابلة للمزامنة بين الهاتف والحاسوب والسحابة والخادم المحلي:
  *   acct        الإعدادات وبيانات الأستاذ
  *   sec:<id>    شعبة
- *   stu:<id>    طالب
+ *   stu:<id>    طالب مع رمزه الشخصي
  *   ses:<id>    محاضرة مع سجلات حضورها
  * كل تعديل يحمل طابعاً زمنياً (u)، وعند التعارض يفوز الأحدث لكل وثيقة، ولكل طالب داخل سجل المحاضرة.
  */
-import { randomId, randomHex, cleanText, toInt, AppError, SECTION_LETTERS, stableStringify } from './util.js';
-import { normalizeName, examKey, phoneKey } from './arabic.js';
+import { randomId, randomHex, randomCode, cleanText, toInt, AppError, SECTION_LETTERS, stableStringify } from './util.js';
+import { normalizeName, examKey, phoneKey, compact } from './arabic.js';
+import { hmacSha256 } from './sha256.js';
 
 /**
  * What to do with a scan the phone saved offline and sent later:
@@ -24,7 +25,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   rotateSeconds: 2, // QR changes every N seconds
   graceSeconds: 8, // how old a scanned code may be when it reaches the server
   lateAfterMinutes: 0, // 0 = off; scans after N minutes are "late"
-  deviceBinding: true, // one phone per student
   allowWeb: true, // kept for backups of the desktop version
   webIpCheck: true, // local network: one student per IP address per lecture
   offlinePolicy: 'smart',
@@ -45,7 +45,6 @@ export function sanitizeSettings(patch, base) {
   if ('rotateSeconds' in p) s.rotateSeconds = toInt(p.rotateSeconds, 2, 1, 30);
   if ('graceSeconds' in p) s.graceSeconds = toInt(p.graceSeconds, 8, 2, 60);
   if ('lateAfterMinutes' in p) s.lateAfterMinutes = toInt(p.lateAfterMinutes, 0, 0, 240);
-  if ('deviceBinding' in p) s.deviceBinding = !!p.deviceBinding;
   if ('allowWeb' in p) s.allowWeb = !!p.allowWeb;
   if ('webIpCheck' in p) s.webIpCheck = !!p.webIpCheck;
   if ('offlinePolicy' in p) s.offlinePolicy = OFFLINE_POLICIES.includes(p.offlinePolicy) ? p.offlinePolicy : 'smart';
@@ -84,13 +83,26 @@ export function mergeDoc(key, a, b) {
       pu: pa ? a.pu || 0 : b.pu || 0,
     };
   }
-  if (kind !== 'ses' || a.del || b.del) return pickLww(a, b);
   const base = pickLww(a, b);
+  if (a.del || b.del) return base;
+  if (kind === 'stu') return withLatestCode(base, base === a ? b : a);
+  if (kind !== 'ses') return base;
   const ra = a.records || {};
   const rb = b.records || {};
   const records = {};
   for (const id of new Set([...Object.keys(ra), ...Object.keys(rb)])) records[id] = pickLww(ra[id], rb[id]);
   return { ...base, records };
+}
+
+/**
+ * The personal code is merged on its own: a new code stays when another device changed something else later, and a copy
+ * from before the codes (an older page) does not remove it. `u` grows, so that older pages take the result too.
+ */
+function withLatestCode(base, other) {
+  const newer = (other.cu || 0) > (base.cu || 0) || ((other.cu || 0) === (base.cu || 0) && !base.code);
+  if (!newer || !other.code || (other.code === base.code && other.cu === base.cu)) return base;
+  const { cu, ...rest } = base;
+  return { ...rest, code: other.code, ...(other.cu ? { cu: other.cu } : {}), u: (base.u || 0) + 1 };
 }
 
 const liveRec = (r) => (r && r.status !== 'absent' ? r : null);
@@ -108,10 +120,37 @@ export function samePerson(a, b) {
   return pa && pb ? pa === pb : normalizeName(a.name) === normalizeName(b.name);
 }
 
+// ------------------------------------------------------------------ personal codes
+/** A code written by the teacher or the deanship: 4 to 20 characters without spaces, or '' when it cannot be one. */
+export function cleanCode(v) {
+  const c = compact(cleanText(v, 60));
+  return c.length >= 4 && c.length <= 20 ? c : '';
+}
+
+/**
+ * The first code of a student: 6 digits that only this teacher's devices can work out (`key`: the account's id). It comes
+ * from the exam number and the name, so a student who is deleted and added again gets the code that was handed out.
+ */
+export function firstCode(key, st) {
+  const ek = examKey(st.studentNo);
+  const h = hmacSha256(String(key), `code:${ek ? `${ek}|${normalizeName(st.name)}` : st.id}`);
+  return String(100000 + ((((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]) >>> 0) % 900000));
+}
+
+/** Of two entries of one student, does `a` hold the code to keep? The newest one, then the one listed first. */
+function codeFirst(a, b) {
+  if (!a.code !== !b.code) return !!a.code;
+  if ((a.cu || 0) !== (b.cu || 0)) return (a.cu || 0) > (b.cu || 0);
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt;
+  return a.id < b.id;
+}
+
 // ------------------------------------------------------------------ teacher data
 export class TeacherData {
-  constructor({ clock } = {}) {
+  /** codeKey: the id of the teacher's account, the same on every device. */
+  constructor({ clock, codeKey } = {}) {
     this.clock = clock || (() => Date.now());
+    this.codeKey = codeKey || '';
     this.d = {
       settings: { ...DEFAULT_SETTINGS },
       su: 0,
@@ -169,7 +208,7 @@ export class TeacherData {
     const id = key.slice(4);
     const kind = docKind(key);
     if (kind === 'sec') { const s = this.getSection(id); if (s) return { ...s }; }
-    if (kind === 'stu') { const s = this.getStudent(id); if (s) return { ...s, devices: { ...(s.devices || {}) } }; }
+    if (kind === 'stu') { const s = this.getStudent(id); if (s) return { ...s }; }
     if (kind === 'ses') {
       const s = this.getSession(id);
       if (s) return { ...s, records: { ...(d.records[id] || {}) } };
@@ -196,7 +235,7 @@ export class TeacherData {
     delete d.tombs[key];
     if (kind === 'ses') delete d.records[id];
     if (!data) return;
-    this.lastU = Math.max(this.lastU, data.u || 0);
+    this.lastU = Math.max(this.lastU, data.u || 0, data.cu || 0);
     if (data.del) {
       d.tombs[key] = { id, del: 1, u: data.u || 0 };
       return;
@@ -321,15 +360,64 @@ export class TeacherData {
     return this.d.students.filter((s) => s.sectionId === sectionId).sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
   }
 
-  /** Every entry of this student in the teacher's lists (a student can be in two sections). */
-  entriesOf(st) {
-    const ek = examKey(st.studentNo);
-    return this.d.students.filter((s) => s.id === st.id || (ek && examKey(s.studentNo) === ek && samePerson(s, st)));
+  /** The entries of the lists grouped by student: one entered in two sections is one student with one code. */
+  people() {
+    const byExam = new Map();
+    const out = [];
+    for (const s of this.d.students) {
+      const k = examKey(s.studentNo);
+      if (!k) { out.push([s]); continue; }
+      const groups = byExam.get(k) || [];
+      const same = groups.filter((g) => g.some((o) => samePerson(o, s)));
+      byExam.set(k, [...groups.filter((g) => !same.includes(g)), [...same.flat(), s]]);
+    }
+    for (const groups of byExam.values()) out.push(...groups);
+    return out;
   }
 
-  /** Another student this phone is linked to, if any. */
-  otherOnDevice(ch, deviceId, st) {
-    return this.d.students.find((s) => s.devices?.[ch]?.id === deviceId && !samePerson(s, st)) || null;
+  /**
+   * Every student gets a personal code, and one student has the same code in every section. The result depends on the
+   * lists only, so two devices of the teacher that do this before they synchronise give the same codes.
+   */
+  ensureCodes() {
+    let n = 0;
+    for (const group of this.people()) {
+      const from = group.reduce((m, s) => (codeFirst(s, m) ? s : m));
+      const code = from.code || firstCode(this.codeKey, from);
+      const cu = from.cu || 0;
+      for (const s of group) {
+        if (s.code === code && (s.cu || 0) === cu) continue;
+        s.code = code;
+        if (cu) s.cu = cu;
+        s.u = (s.u || 0) + 1;
+        this.lastU = Math.max(this.lastU, s.u);
+        this.touch(`stu:${s.id}`);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /** A new code (lost, or known to somebody else): the old one stops working at once, on the phone it is used on too. */
+  newCode(id) {
+    const st = this.getStudent(id);
+    if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
+    const code = randomCode();
+    const cu = this.stamp();
+    for (const s of this.people().find((g) => g.includes(st))) {
+      Object.assign(s, { code, cu, u: this.stamp() });
+      this.touch(`stu:${s.id}`);
+    }
+    return st;
+  }
+
+  /** The teacher printed or handed out the codes of this section. */
+  codesGiven(sectionId) {
+    const sec = this._section(sectionId);
+    sec.codesAt = this.now();
+    sec.u = this.stamp();
+    this.touch(`sec:${sectionId}`);
+    return sec;
   }
 
   /** The student of a section with this exam number (compared in its normal form). */
@@ -340,9 +428,10 @@ export class TeacherData {
   }
 
   /**
-   * Add students from the teacher's list or the deanship's file: [{name, studentNo, phone}].
+   * Add students from the teacher's list or the deanship's file: [{name, studentNo, phone, code}].
    * A student already in the section (same exam number, or the same name without a different exam number)
    * is not added twice: the missing exam number or phone is filled in, so the file can be imported again.
+   * `code` is for lists that come with a personal code; the others get one here.
    */
   addStudents(sectionId, items) {
     this._section(sectionId);
@@ -356,6 +445,7 @@ export class TeacherData {
       if (name.length < 2 || !normalizeName(name)) continue;
       const studentNo = cleanText(it?.studentNo, 40);
       const phone = cleanText(it?.phone, 30);
+      const code = cleanCode(it?.code);
       const norm = normalizeName(name);
       const same = (studentNo && this.studentByExam(sectionId, studentNo))
         || this.studentsOf(sectionId).find((s) => normalizeName(s.name) === norm && (!s.studentNo || !studentNo || examKey(s.studentNo) === examKey(studentNo)));
@@ -363,6 +453,7 @@ export class TeacherData {
         const patch = {};
         if (studentNo && !same.studentNo) patch.studentNo = studentNo;
         if (phone && phone !== same.phone) patch.phone = phone;
+        if (code && examKey(code) !== examKey(same.code)) Object.assign(patch, { code, cu: this.stamp() });
         if (Object.keys(patch).length) {
           Object.assign(same, patch, { u: this.stamp() });
           this.touch(`stu:${same.id}`);
@@ -379,7 +470,7 @@ export class TeacherData {
         studentNo,
         phone,
         notes: '',
-        devices: {},
+        ...(code ? { code, cu: this.stamp() } : {}),
         order: order++,
         createdAt: now,
         u: this.stamp(),
@@ -388,6 +479,7 @@ export class TeacherData {
       this.touch(`stu:${st.id}`);
       added.push(st);
     }
+    this.ensureCodes();
     return { added, updated, skipped };
   }
 
@@ -413,6 +505,7 @@ export class TeacherData {
     }
     st.u = this.stamp();
     this.touch(`stu:${id}`);
+    this.ensureCodes();
     return st;
   }
 
@@ -421,40 +514,6 @@ export class TeacherData {
     this.d.students = this.d.students.filter((s) => !set.has(s.id));
     for (const id of set) this.tomb(`stu:${id}`);
     return set.size;
-  }
-
-  /**
-   * Let a student use a new phone: removes the link in every section. `released` keeps what was removed and when,
-   * so the sign-in (which looks at the lists of all teachers) no longer counts the old phone.
-   */
-  resetDevice(id) {
-    const st = this.getStudent(id);
-    if (!st) throw new AppError('NO_STUDENT', 'الطالب غير موجود');
-    const entries = this.entriesOf(st);
-    const removed = {};
-    for (const s of entries) {
-      for (const [ch, b] of Object.entries(s.devices || {})) if (b?.id && !(removed[ch]?.at >= b.at)) removed[ch] = b;
-    }
-    const at = this.now();
-    for (const s of entries) {
-      s.released = { ...removed, at };
-      s.devices = {};
-      s.u = this.stamp();
-      this.touch(`stu:${s.id}`);
-    }
-    return st;
-  }
-
-  /** `host`: the address of the hall PC the phone used (a phone has a separate id for each address). */
-  bindDevice(student, ch, deviceId, at, host) {
-    const cur = student.devices?.[ch];
-    if (!deviceId || (cur?.id === deviceId && (cur.host || !host))) return;
-    // a scan that arrived before the teacher released the phone but was read after it
-    const link = { id: deviceId, at: Math.max(at, (student.released?.at || 0) + 1) };
-    if (host) link.host = host;
-    student.devices = { ...(student.devices || {}), [ch]: link };
-    student.u = this.stamp();
-    this.touch(`stu:${student.id}`);
   }
 
   // ---------------------------------------------------------------- sessions
@@ -690,13 +749,15 @@ export class TeacherData {
     const sections = (data.sections || []).filter((s) => s && s.id && SHIFTS.has(s.shift));
     const secIds = new Set(sections.map((s) => s.id));
     this.d.sections = sections.map((s, i) => ({
-      id: String(s.id), shift: s.shift, name: cleanText(s.name, 30) || SECTION_LETTERS[i % 28], order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
+      id: String(s.id), shift: s.shift, name: cleanText(s.name, 30) || SECTION_LETTERS[i % 28], order: toInt(s.order, i), createdAt: toInt(s.createdAt, now),
+      ...(s.codesAt ? { codesAt: toInt(s.codesAt, now) } : {}), u: this.stamp(),
     }));
     this.d.students = (data.students || []).filter((s) => s && s.id && secIds.has(s.sectionId) && cleanText(s.name, 120).length >= 2).map((s, i) => ({
       id: String(s.id), sectionId: s.sectionId, name: cleanText(s.name, 120), studentNo: cleanText(s.studentNo, 40), phone: cleanText(s.phone, 30), notes: cleanText(s.notes, 300),
-      devices: s.devices && typeof s.devices === 'object' ? s.devices : {}, ...(s.released?.at ? { released: s.released } : {}),
+      ...(cleanCode(s.code) ? { code: cleanCode(s.code), cu: this.stamp() } : {}),
       order: toInt(s.order, i), createdAt: toInt(s.createdAt, now), u: this.stamp(),
     }));
+    this.ensureCodes();
     const stuIds = new Set(this.d.students.map((s) => s.id));
     this.d.sessions = [];
     this.d.records = {};

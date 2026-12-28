@@ -220,10 +220,7 @@ import { examKey } from './core/arabic.js';
     S.recordTick++;
     if (!S.live || e.sessionId !== S.live.session.id) return;
     const st = S.live.students.find((x) => x.id === e.studentId);
-    if (st) {
-      st.record = e.record;
-      if (e.student && 'deviceBound' in e.student) st.deviceBound = e.student.deviceBound;
-    }
+    if (st) st.record = e.record;
     if (e.counts) S.live.counts = e.counts;
     if (e.record && !e.manual && e.student) {
       S.feed.unshift({ key: `${e.studentId}-${Date.now()}`, name: e.student.name, at: e.record.at, status: e.record.status, method: e.record.method });
@@ -381,7 +378,7 @@ import { examKey } from './core/arabic.js';
           <div class="features">
             <div class="feature"><ic name="refresh"/><div><b>رمز يتغيّر كل ثانيتين</b><small>تصوير الرمز وإرساله لطالب غائب لا ينفع</small></div></div>
             <div class="feature"><ic name="wifiOff"/><div><b>يعمل عند انقطاع الإنترنت</b><small>تُحفظ التسجيلات في هواتف الطلاب وتصل عند عودة الاتصال</small></div></div>
-            <div class="feature"><ic name="phone"/><div><b>هاتف واحد لكل طالب</b><small>يبقى حساب الطالب على هاتفه، فلا يسجّل عن زميله</small></div></div>
+            <div class="feature"><ic name="key"/><div><b>رمز شخصي لكل طالب</b><small>حسابه يعمل على هاتف واحد، ومن يسجّل الخروج ينتظر 15 دقيقة</small></div></div>
             <div class="feature"><ic name="sheet"/><div><b>تقارير Excel</b><small>نسب الحضور والغياب والإنذارات لكل شعبة</small></div></div>
           </div>
         </div>
@@ -463,10 +460,166 @@ import { examKey } from './core/arabic.js';
     </div>`,
   };
 
+  // ---------------------------------------------------------------- personal codes
+  const siteOffline = () => !!(S.server && S.server.mode === 'cloud' && S.server.online === false);
+
+  /** The code of one student: to tell it again, or to replace it. */
+  const CodeModal = {
+    components: { Modal },
+    props: { student: Object },
+    emits: ['close', 'changed'],
+    data() { return { code: this.student.code, fresh: false }; },
+    computed: {
+      hasExam() { return !!examKey(this.student.studentNo); },
+      message() {
+        const link = S.server && S.server.mode === 'cloud' ? S.server.studentUrl : '';
+        return [
+          `رمزك الشخصي لتسجيل الحضور في مادة ${S.account.subject}: ${this.code}`,
+          `الرقم الامتحاني: ${this.student.studentNo}`,
+          link && `صفحة الطالب: ${link}`,
+          'لا تعطِ رمزك لأحد.',
+        ].filter(Boolean).join('\n');
+      },
+    },
+    methods: {
+      copy() {
+        navigator.clipboard.writeText(this.message)
+          .then(() => toast('تم نسخ الرسالة، الصقها في محادثة خاصة مع الطالب', 'ok'))
+          .catch(() => toast('المتصفح منع النسخ، اكتب الرمز للطالب', 'bad'));
+      },
+      async renew() {
+        const yes = await ask({
+          title: 'رمز جديد',
+          message: `سيتوقف الرمز الحالي للطالب ${this.student.name} فوراً، ويُسجَّل خروجه من الهاتف الذي دخل منه. يستطيع الدخول بالرمز الجديد من أي هاتف مباشرة دون انتظار.`,
+          okText: 'رمز جديد',
+        });
+        if (!yes) return;
+        const st = await call('students:newCode', { id: this.student.id });
+        this.code = st.code;
+        this.fresh = true;
+        this.$emit('changed');
+        if (siteOffline()) toast('سيعمل الرمز الجديد عند عودة الاتصال بالإنترنت', 'info', 6000);
+      },
+    },
+    template: `
+    <modal title="الرمز الشخصي" icon="key" @close="$emit('close')">
+      <div class="center">
+        <h3>{{ student.name }}</h3>
+        <p class="muted" v-if="hasExam">الرقم الامتحاني <b class="num ltr">{{ student.studentNo }}</b></p>
+        <div class="code-big num ltr" :class="{ fresh }">{{ code }}</div>
+        <p class="small" v-if="fresh" style="color:var(--ok);font-weight:800">رمز جديد: أعطه للطالب، فالرمز القديم لم يعد يعمل</p>
+      </div>
+      <div class="banner" v-if="!hasExam" style="margin:14px 0 0"><ic name="alert"/><span>أضف الرقم الامتحاني للطالب أولاً، فهو يدخل بالرقم الامتحاني والرمز الشخصي معاً.</span></div>
+      <p class="muted small mt-12">إذا ضاع الرمز، أو عرفه شخص آخر، أو غيّر الطالب هاتفه ولا يريد الانتظار، فأعطه رمزاً جديداً.</p>
+      <template #foot>
+        <button class="btn primary" v-if="hasExam" @click="copy"><ic name="copy"/> نسخ رسالة للطالب</button>
+        <button class="btn" @click="renew"><ic name="refresh"/> رمز جديد</button>
+        <span class="grow"></span>
+        <button class="btn" @click="$emit('close')">إغلاق</button>
+      </template>
+    </modal>`,
+  };
+
+  /** Hand out the codes of one section or several: slips to cut, or an Excel file. */
+  const CodesModal = {
+    components: { Modal },
+    props: { sections: Array },
+    emits: ['close', 'done'],
+    data() { return { which: 'all', sheet: null, busy: false }; },
+    computed: {
+      ids() { return this.sections.map((s) => s.id); },
+      title() { return this.sections.length === 1 ? 'الرموز الشخصية: ' + this.sections[0].label : 'الرموز الشخصية لكل الشعب'; },
+      due() { return this.sections.reduce((n, s) => n + s.codesDue, 0); },
+      total() { return this.sections.reduce((n, s) => n + s.summary.students, 0); },
+      /** Some have their codes already, others were added later. */
+      mixed() { return this.due > 0 && this.sections.some((s) => s.codesAt); },
+      givenAt() { return this.sections.length === 1 ? this.sections[0].codesAt : null; },
+    },
+    created() { if (this.mixed) this.which = 'new'; },
+    beforeUnmount() { document.body.classList.remove('printing'); },
+    methods: {
+      async given() {
+        await call('codes:given', { sectionIds: this.ids });
+        this.$emit('done');
+      },
+      async print() {
+        const sheet = await call('codes:sheet', { sectionIds: this.ids, onlyNew: this.which === 'new' });
+        sheet.sections = sheet.sections.filter((s) => s.students.length);
+        if (!sheet.sections.length) { toast('أضف الأرقام الامتحانية للطلاب أولاً', 'bad'); return; }
+        for (const sec of sheet.sections) {
+          sec.rows = [];
+          for (let i = 0; i < sec.students.length; i += 3) sec.rows.push([0, 1, 2].map((k) => sec.students[i + k] || null));
+        }
+        this.sheet = sheet;
+        await this.$nextTick();
+        const over = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', over); };
+        window.addEventListener('afterprint', over);
+        document.body.classList.add('printing'); // the printer sees the slips only
+        window.print();
+        await call('codes:given', { sectionIds: this.ids });
+        refreshSections();
+      },
+      async excel() {
+        this.busy = true;
+        try {
+          const f = await call('codes:export', { sectionIds: this.ids });
+          if (!f) return;
+          toast('تم تنزيل ملف Excel', 'ok');
+          await call('codes:given', { sectionIds: this.ids });
+          refreshSections();
+        } finally { this.busy = false; }
+      },
+    },
+    template: `
+    <modal :title="title" icon="key" @close="$emit('done')">
+      <p>يدخل كل طالب صفحة الطالب <b>برقمه الامتحاني ورمزه الشخصي</b>، ولا يستطيع تسجيل حضوره بدونهما. سلّم كل طالب رمزه وحده.</p>
+      <div class="pick mt-12" v-if="mixed">
+        <label :class="{ on: which === 'new' }"><input type="radio" value="new" v-model="which"> المضافون بعد آخر تسليم للرموز <b class="num">({{ due }})</b></label>
+        <label :class="{ on: which === 'all' }"><input type="radio" value="all" v-model="which"> كل الطلاب <b class="num">({{ total }})</b></label>
+      </div>
+      <div class="hand-out mt-12">
+        <button @click="print"><ic name="printer"/><span><b>طباعة قصاصات للتوزيع</b><small>قصاصة لكل طالب فيها اسمه ورقمه الامتحاني ورمزه، تقصّها وتوزعها في القاعة</small></span></button>
+        <button @click="excel" :disabled="busy"><ic name="sheet"/><span><b>تنزيل ملف Excel</b><small>قائمة الأسماء والرموز، لترسل لكل طالب رمزه في محادثة خاصة</small></span></button>
+      </div>
+      <div class="banner" style="margin:14px 0 0"><ic name="shield"/><span>لا تنشر القائمة في مجموعة الطلاب: من يعرف رمز زميله يستطيع الدخول بحسابه.</span></div>
+      <p class="muted small mt-12">لرؤية رمز طالب واحد أو استبداله اضغط أيقونة المفتاح بجانب اسمه في صفحة الشعبة.<template v-if="givenAt"> آخر تسليم للرموز: {{ F.dateMid(givenAt) }}.</template></p>
+      <template #foot>
+        <button class="btn" v-if="due" @click="given"><ic name="check"/> سلّمتها للطلاب، لا تذكّرني</button>
+        <span class="grow"></span>
+        <button class="btn" @click="$emit('done')">إغلاق</button>
+      </template>
+      <teleport to="body">
+        <div id="print" v-if="sheet">
+          <section v-for="sec in sheet.sections" :key="sec.id">
+            <header><b>الرموز الشخصية: {{ sec.label }}</b><span>مادة {{ sheet.subject }} · {{ sheet.teacher }} · {{ sec.students.length }} طالب</span></header>
+            <table>
+              <tr v-for="(row, i) in sec.rows" :key="i">
+                <td v-for="(st, k) in row" :key="k" :class="{ none: !st }">
+                  <div class="slip" v-if="st">
+                    <div class="slip-text">
+                      <b class="slip-name">{{ st.name }}</b>
+                      <small>مادة {{ sheet.subject }}</small>
+                      <div><small>الرقم الامتحاني</small><span class="ltr">{{ st.studentNo }}</span></div>
+                      <div><small>الرمز الشخصي</small><strong class="ltr">{{ st.code }}</strong></div>
+                    </div>
+                    <div class="slip-qr" v-if="sheet.qr"><div v-html="sheet.qr"></div><small>صفحة الطالب</small></div>
+                  </div>
+                </td>
+              </tr>
+            </table>
+          </section>
+        </div>
+      </teleport>
+    </modal>`,
+  };
+
   // ---------------------------------------------------------------- home
   const HomeView = {
-    data() { return { atRisk: [], recent: [] }; },
+    components: { CodesModal },
+    data() { return { atRisk: [], recent: [], handing: [] }; },
     computed: {
+      due() { return S.sections.filter((s) => s.codesDue); },
+      handingOut() { return S.sections.filter((s) => this.handing.includes(s.id)); },
       morning() { return S.sections.filter((s) => s.shift === 'morning'); },
       evening() { return S.sections.filter((s) => s.shift === 'evening'); },
       totals() {
@@ -516,6 +669,16 @@ import { examKey } from './core/arabic.js';
         </div>
       </div>
       <div class="banner" v-if="serverWarning"><ic name="wifiOff"/><span class="grow">{{ serverWarning }}</span><button class="btn sm" @click="go('help')">طريقة الاتصال</button></div>
+      <div class="banner" v-if="S.server && S.server.outdated"><ic name="database"/>
+        <span class="grow" v-if="S.server.mode === 'local'">ملف الخادم <b class="ltr">server.py</b> أقدم من صفحات الموقع، ولن يستطيع الطلاب الدخول برموزهم قبل تحديثه: استبدله بالملف الجديد ثم شغّل الخادم من جديد.</span>
+        <span class="grow" v-else>قاعدة بيانات الموقع تحتاج تحديثاً، ولن يستطيع الطلاب الدخول برموزهم قبله: شغّل ملف <b class="ltr">hadir.sql</b> من جديد في Supabase (راجع دليل التشغيل)، أو أبلغ من يدير الموقع.</span>
+      </div>
+      <div class="banner info" v-if="due.length">
+        <ic name="key"/>
+        <span class="grow">لكل طالب <b>رمز شخصي</b> يدخل به من هاتفه مع رقمه الامتحاني. سلّم الطلاب رموزهم قبل المحاضرة القادمة: {{ due.length === 1 ? due[0].label : due.length + ' شعب لم تستلم رموزها' }}.</span>
+        <button class="btn sm primary" @click="handing = due.map((s) => s.id)">تسليم الرموز</button>
+      </div>
+      <codes-modal v-if="handingOut.length" :sections="handingOut" @done="handing = []"/>
 
       <div class="stats">
         <div class="card stat"><div class="ic-box tint-teal"><ic name="grid"/></div><div><b class="num">{{ S.sections.length }}</b><small>شعبة</small></div></div>
@@ -596,7 +759,7 @@ import { examKey } from './core/arabic.js';
     data() { return { tab: 'paste', text: '', items: [], file: '', busy: false }; },
     computed: {
       noExam() { return this.items.filter((it) => !examKey(it.studentNo)).length; },
-      noPhone() { return this.items.filter((it) => examKey(it.studentNo) && !it.phone).length; },
+      withCode() { return this.items.filter((it) => it.code).length; },
       dupes() {
         const seen = new Map();
         for (const it of this.items) { const k = examKey(it.studentNo); if (k) seen.set(k, (seen.get(k) || 0) + 1); }
@@ -641,7 +804,7 @@ import { examKey } from './core/arabic.js';
     },
     template: `
     <modal :title="'إضافة طلاب إلى ' + section.label" wide icon="users" @close="$emit('close')">
-      <div class="banner info" style="margin-bottom:14px"><ic name="info"/><span>أضف قائمة العمادة: <b>الاسم والرقم الامتحاني ورقم الهاتف</b>. يسجّل الطالب دخوله في هاتفه بالرقم الامتحاني ورقم الهاتف، ولا يُقبل حضوره إلا إذا طابقا هذه القائمة.</span></div>
+      <div class="banner info" style="margin-bottom:14px"><ic name="info"/><span>أضف قائمة العمادة: <b>الاسم والرقم الامتحاني</b>، ورقم الهاتف إن وُجد. يُنشئ النظام لكل طالب رمزاً شخصياً يدخل به من هاتفه، وإذا كان في القائمة عمود «الرمز الشخصي» فسيُستخدم كما هو.</span></div>
       <div class="tabs" style="padding:0;margin-bottom:16px">
         <button class="tab" :class="{ active: tab === 'paste' }" @click="switchTab('paste')"><ic name="pencil"/> لصق من Excel أو كتابة</button>
         <button class="tab" :class="{ active: tab === 'file' }" @click="switchTab('file')"><ic name="sheet"/> رفع ملف Excel</button>
@@ -673,12 +836,12 @@ import { examKey } from './core/arabic.js';
               <span v-if="!it.studentNo" class="badge b-absent">بلا رقم امتحاني</span>
               <span v-else class="ltr num" :style="isDupe(it) ? 'color:var(--bad);font-weight:800' : ''" :title="isDupe(it) ? 'رقم مكرر' : 'الرقم الامتحاني'">{{ it.studentNo }}</span>
               <span v-if="it.phone" class="muted ltr num" title="رقم الهاتف">{{ it.phone }}</span>
-              <span v-else-if="it.studentNo" class="badge b-grey">بلا هاتف</span>
+              <span v-if="it.code" class="badge b-ok" title="الرمز الشخصي من القائمة"><ic name="key"/> رمزه من القائمة</span>
             </div>
           </div>
           <div class="empty small" v-else style="border:1px solid var(--border);border-radius:12px">ستظهر القائمة هنا</div>
           <p class="small mt-8" v-if="noExam" style="color:var(--bad)"><b class="num">{{ noExam }}</b> بلا رقم امتحاني: لن يستطيعوا تسجيل حضورهم حتى تضيف أرقامهم.</p>
-          <p class="small mt-8 muted" v-if="noPhone"><b class="num">{{ noPhone }}</b> بلا رقم هاتف: يدخلون بالرقم الامتحاني وحده، ويبقى كل منهم مرتبطاً بأول هاتف يسجّل منه.</p>
+          <p class="small mt-8 muted" v-if="withCode"><b class="num">{{ withCode }}</b> طالب رمزه الشخصي موجود في القائمة، والباقون يُنشئ النظام رموزهم.</p>
           <p class="small mt-8" v-if="dupes.size" style="color:var(--bad)"><b class="num">{{ dupes.size }}</b> رقم امتحاني مكرر في القائمة (بالأحمر). تأكد منها قبل الإضافة.</p>
         </div>
       </div>
@@ -688,19 +851,6 @@ import { examKey } from './core/arabic.js';
       </template>
     </modal>`,
   };
-
-  /** The student changed phones: the old one is no longer theirs. Resolves true when done. */
-  async function allowNewPhone(st) {
-    const yes = await ask({
-      title: 'السماح بهاتف جديد',
-      message: `سيستطيع ${st.name} الدخول من هاتف جديد، ويرتبط حسابه به بعد أول حضور. ولن يُقبل حضوره من الهاتف القديم بعدها. استخدم هذا إذا غيّر الطالب هاتفه أو مُسحت بيانات متصفحه.`,
-      okText: 'السماح بهاتف جديد',
-    });
-    if (!yes) return false;
-    await call('students:resetDevice', { id: st.id });
-    toast('يستطيع الطالب الآن الدخول من هاتف جديد', 'ok');
-    return true;
-  }
 
   // ---------------------------------------------------------------- student edit modal
   const StudentModal = {
@@ -721,9 +871,6 @@ import { examKey } from './core/arabic.js';
           this.$emit('done');
         } finally { this.busy = false; }
       },
-      async newPhone() {
-        if (await allowNewPhone(this.student)) this.$emit('done');
-      },
       async remove() {
         if (!(await ask({ title: 'حذف الطالب', message: `سيتم حذف ${this.student.name} وكل سجلات حضوره. لا يمكن التراجع.`, okText: 'حذف', danger: true }))) return;
         await call('students:delete', { ids: [this.student.id] });
@@ -737,9 +884,9 @@ import { examKey } from './core/arabic.js';
         <div class="field"><label>الاسم</label><input class="input" v-model="f.name"></div>
         <div class="grid-2">
           <div class="field"><label>الرقم الامتحاني</label><input class="input ltr" v-model="f.studentNo" inputmode="numeric" placeholder="مطلوب لتسجيل الحضور"></div>
-          <div class="field"><label>رقم الهاتف</label><input class="input ltr" v-model="f.phone" type="tel" inputmode="tel" placeholder="07XXXXXXXXX"></div>
+          <div class="field"><label>رقم الهاتف</label><input class="input ltr" v-model="f.phone" type="tel" inputmode="tel" placeholder="اختياري"></div>
         </div>
-        <p class="muted small" style="margin:-6px 0 0">يدخل الطالب صفحة الطالب بهذين الرقمين. إذا تُرك رقم الهاتف فارغاً يكفي الرقم الامتحاني.</p>
+        <p class="muted small" style="margin:-6px 0 0">يدخل الطالب صفحة الطالب بالرقم الامتحاني والرمز الشخصي. تجد رمزه في أيقونة المفتاح بجانب اسمه.</p>
         <div class="grid-2">
           <div class="field"><label>الشعبة</label>
             <select class="input select" v-model="f.sectionId">
@@ -747,15 +894,6 @@ import { examKey } from './core/arabic.js';
             </select>
           </div>
           <div class="field"><label>ملاحظات</label><input class="input" v-model="f.notes"></div>
-        </div>
-        <div class="card card-pad row" style="background:#f8fafc">
-          <ic name="phone" style="width:26px;height:26px;color:var(--muted)"/>
-          <div class="grow">
-            <b>{{ student.deviceBound ? 'حسابه مرتبط بهاتفه' : 'لم يسجّل حضوره معك من هاتف بعد' }}</b>
-            <div class="muted small" v-if="student.deviceBound">منذ {{ F.dateShort(student.deviceBoundAt) }} · لا يُقبل حضوره إلا من هذا الهاتف، ولا يمكنه تسجيل الخروج منه</div>
-            <div class="muted small" v-else>سيرتبط حسابه بأول هاتف يسجّل منه. إذا كان مرتبطاً بهاتف قديم لدى أستاذ آخر فاسمح له بهاتف جديد</div>
-          </div>
-          <button class="btn sm" @click="newPhone"><ic name="unlink"/> السماح بهاتف جديد</button>
         </div>
       </div>
       <template #foot>
@@ -861,9 +999,9 @@ import { examKey } from './core/arabic.js';
 
   // ---------------------------------------------------------------- section view
   const SectionView = {
-    components: { AddStudentsModal, StudentModal, HistoryModal, Matrix },
+    components: { AddStudentsModal, StudentModal, HistoryModal, CodeModal, CodesModal, Matrix },
     props: { id: String, tab: String },
-    data() { return { d: null, t: this.tab || 'students', q: '', modal: null, editing: null, historyId: null }; },
+    data() { return { d: null, t: this.tab || 'students', q: '', modal: null, editing: null, historyId: null, coding: null, showCodes: false }; },
     computed: {
       students() {
         if (!this.d) return [];
@@ -889,9 +1027,6 @@ import { examKey } from './core/arabic.js';
         if (f) toast('تم تنزيل ملف Excel', 'ok');
       },
       after() { this.modal = null; this.editing = null; this.load(); refreshSections(); },
-      async newPhone(st) {
-        if (await allowNewPhone(st)) this.load();
-      },
       async removeStudent(st) {
         if (!(await ask({ title: 'حذف الطالب', message: `سيتم حذف ${st.name} وكل سجلات حضوره.`, okText: 'حذف', danger: true }))) return;
         await call('students:delete', { ids: [st.id] });
@@ -930,34 +1065,43 @@ import { examKey } from './core/arabic.js';
           <div class="toolbar">
             <input class="input search" style="max-width:340px;height:40px" v-model="q" placeholder="بحث بالاسم أو الرقم الامتحاني أو الهاتف">
             <span class="grow"></span>
-            <span class="muted small"><ic name="phone"/> مرتبط بهاتف: {{ d.students.filter(s => s.deviceBound).length }}</span>
+            <template v-if="d.students.length">
+              <button class="btn sm" @click="showCodes = !showCodes"><ic :name="showCodes ? 'eyeOff' : 'eye'"/> {{ showCodes ? 'إخفاء الرموز' : 'إظهار الرموز' }}</button>
+              <button class="btn sm" @click="modal = 'codes'"><ic name="printer"/> طباعة الرموز الشخصية</button>
+            </template>
           </div>
           <div v-if="!d.students.length" class="empty">
             <ic name="users"/><h4>لا يوجد طلاب في هذه الشعبة</h4>
-            <p>أضف قائمة العمادة (الاسم والرقم الامتحاني ورقم الهاتف) باللصق أو من ملف Excel</p>
+            <p>أضف قائمة العمادة (الاسم والرقم الامتحاني) باللصق أو من ملف Excel</p>
             <button class="btn primary mt-12" @click="modal = 'add'"><ic name="plus"/> إضافة طلاب</button>
           </div>
           <div class="banner" v-if="d.students.length && noExam" style="margin:0 0 12px">
             <ic name="alert"/><span class="grow"><b class="num">{{ noExam }}</b> طالب بلا رقم امتحاني لن يستطيعوا تسجيل حضورهم. أضف أرقامهم من زر التعديل، أو الصق قائمة العمادة من «إضافة طلاب» فتُكمَّل الأرقام الناقصة.</span>
           </div>
+          <div class="banner info" v-if="d.section.codesDue" style="margin:0 0 12px">
+            <ic name="key"/>
+            <span class="grow" v-if="d.section.codesAt"><b class="num">{{ d.section.codesDue }}</b> طالب أُضيفوا بعد تسليم الرموز. سلّمهم رموزهم الشخصية ليستطيعوا الدخول.</span>
+            <span class="grow" v-else>سلّم الطلاب رموزهم الشخصية قبل المحاضرة القادمة: يدخل كل طالب من هاتفه برقمه الامتحاني ورمزه الشخصي.</span>
+            <button class="btn sm primary" @click="modal = 'codes'">تسليم الرموز</button>
+          </div>
           <div class="table-wrap" v-if="d.students.length" style="max-height:calc(100vh - 430px)">
             <table class="table">
-              <thead><tr><th style="width:44px">ت</th><th>الاسم</th><th>الرقم الامتحاني</th><th>رقم الهاتف</th><th>حضور</th><th>غياب</th><th>نسبة الحضور</th><th>الحالة</th><th>الربط</th><th></th></tr></thead>
+              <thead><tr><th style="width:44px">ت</th><th>الاسم</th><th>الرقم الامتحاني</th><th>الرمز الشخصي</th><th>رقم الهاتف</th><th>حضور</th><th>غياب</th><th>نسبة الحضور</th><th>الحالة</th><th></th></tr></thead>
               <tbody>
                 <tr v-for="(st, i) in students" :key="st.id" class="clickable" @click="historyId = st.id">
                   <td class="muted num">{{ i + 1 }}</td>
                   <td class="name-cell">{{ st.name }}</td>
                   <td class="ltr num"><span v-if="st.studentNo">{{ st.studentNo }}</span><span v-else class="badge b-absent">لا يوجد</span></td>
+                  <td class="ltr num"><b v-if="showCodes" class="code">{{ st.code }}</b><span v-else class="muted" title="اضغط «إظهار الرموز» أو أيقونة المفتاح">••••••</span></td>
                   <td class="muted ltr num">{{ st.phone || '—' }}</td>
                   <td class="num">{{ st.stats.present + st.stats.late }}</td>
                   <td class="num">{{ st.stats.absent + st.stats.pending }}<span class="muted small" v-if="st.stats.excused"> (+{{ st.stats.excused }} مجاز)</span></td>
                   <td><span class="pct num" :class="pctCls(st.stats)">{{ F.pct(st.stats.attendancePct) }}</span></td>
                   <td><span class="badge" :class="LEVEL[st.stats.level].cls">{{ LEVEL[st.stats.level].label }}</span></td>
-                  <td><span v-if="st.deviceBound" class="badge b-ok" title="مرتبط بهاتف الطالب"><ic name="phone"/> مرتبط</span><span v-else class="badge b-grey" title="سيرتبط بأول هاتف يسجّل منه">—</span></td>
                   <td @click.stop>
                     <div class="actions">
+                      <button class="btn ghost sm icon" title="الرمز الشخصي" @click="coding = st"><ic name="key"/></button>
                       <button class="btn ghost sm icon" title="تعديل" @click="editing = st"><ic name="pencil"/></button>
-                      <button class="btn ghost sm icon" title="السماح بهاتف جديد" v-if="st.deviceBound" @click="newPhone(st)"><ic name="unlink"/></button>
                       <button class="btn ghost sm icon" title="حذف" @click="removeStudent(st)"><ic name="trash"/></button>
                     </div>
                   </td>
@@ -991,6 +1135,8 @@ import { examKey } from './core/arabic.js';
       </div>
 
       <add-students-modal v-if="modal === 'add'" :section="d.section" @close="modal = null" @done="after"/>
+      <codes-modal v-if="modal === 'codes'" :sections="[d.section]" @done="after"/>
+      <code-modal v-if="coding" :student="coding" @close="coding = null" @changed="load"/>
       <student-modal v-if="editing" :student="editing" @close="editing = null" @done="after"/>
       <history-modal v-if="historyId" :student-id="historyId" @close="historyId = null"/>
     </div>
@@ -1374,7 +1520,7 @@ import { examKey } from './core/arabic.js';
         <div class="card">
           <div class="card-head"><ic name="shield"/><h3>الحماية من التلاعب</h3></div>
           <div class="card-body">
-            <toggle v-model="set.deviceBinding" title="ربط كل طالب بهاتف واحد" desc="بعد أول حضور مقبول يبقى حساب الطالب على هاتفه: لا يمكنه تسجيل الخروج منه حتى لو أغلق الموقع، ولا يمكن لهاتف واحد تسجيل طالبين. وإذا غيّر الطالب هاتفه تسمح له أنت بهاتف جديد من صفحة الشعبة."/>
+            <div class="rule"><ic name="key"/><span><b>دخول الطالب برمزه الشخصي</b><small>يدخل كل طالب برقمه الامتحاني ورمزه الشخصي، ويعمل حسابه على هاتف واحد. إذا سجّل الخروج فلا يستطيع أحد الدخول من هاتفه، ولا يُفتح حسابه من أي هاتف آخر، لمدة 15 دقيقة. ولا يسجّل الهاتف الواحد طالبين في المحاضرة نفسها.</small></span></div>
             <toggle v-model="set.webIpCheck" title="طالب واحد لكل جهاز في شبكة القاعة" desc="عند استخدام الخادم المحلي: إذا سجّل طالبان من نفس الجهاز (نفس عنوان الشبكة) في المحاضرة نفسها يُعلَّق الثاني حتى توافق عليه أو ترفضه."/>
           </div>
         </div>
@@ -1582,15 +1728,15 @@ import { examKey } from './core/arabic.js';
     <div>
       <div class="steps-grid" style="margin-bottom:18px" v-if="!local">
         <div class="card step"><div class="n">1</div><b>افتح الموقع</b><p>سجّل الدخول من حاسوب القاعة أو أي جهاز، واعرض الصفحة على الشاشة أو البروجكتر. يمكنك فتح حسابك من أكثر من جهاز وستظهر البيانات نفسها.</p></div>
-        <div class="card step"><div class="n">2</div><b>صفحة الطالب</b><p>يفتح الطلاب رابط صفحة الطالب مرة واحدة (بمسح الرمز أدناه) ويضيفونها إلى الشاشة الرئيسية، فتعمل بعدها حتى بدون إنترنت.</p></div>
+        <div class="card step"><div class="n">2</div><b>الرموز الشخصية</b><p>افتح الشعبة واطبع الرموز الشخصية ووزّعها. يفتح الطلاب صفحة الطالب (بمسح الرمز أدناه) ويضيفونها إلى الشاشة الرئيسية، فتعمل بعدها حتى بدون إنترنت.</p></div>
         <div class="card step"><div class="n">3</div><b>أخذ الحضور</b><p>اختر الشعبة واضغط «أخذ الحضور». يظهر رمز QR يتغير كل ثانيتين.</p></div>
-        <div class="card step"><div class="n">4</div><b>المسح</b><p>يسجّل الطالب دخوله في صفحة الطالب مرة واحدة بالرقم الامتحاني ورقم الهاتف، ثم يمسح الرمز. يُقبل حضوره إذا طابقا قائمة الشعبة، ويبقى حسابه بعدها على هذا الهاتف ولا يمكنه تسجيل الخروج منه.</p></div>
+        <div class="card step"><div class="n">4</div><b>المسح</b><p>يدخل الطالب صفحة الطالب مرة واحدة برقمه الامتحاني ورمزه الشخصي، ثم يمسح رمز الحضور في كل محاضرة. يبقى حسابه مفتوحاً على هاتفه حتى لو أغلق الموقع.</p></div>
       </div>
       <div class="steps-grid" style="margin-bottom:18px" v-else>
         <div class="card step"><div class="n">1</div><b>شغّل الخادم</b><p>شغّل ملف «Start-Hadir» على الحاسوب واترك نافذته مفتوحة طوال المحاضرة. هذه الصفحة تعمل من الحاسوب نفسه.</p></div>
         <div class="card step"><div class="n">2</div><b>شبكة واحدة</b><p>اربط الحاسوب وهواتف الطلاب بنفس الواي فاي، أو شغّل نقطة اتصال من هاتفك واربط بها الجميع. لا تحتاج رصيد إنترنت.</p></div>
         <div class="card step"><div class="n">3</div><b>أخذ الحضور</b><p>اختر الشعبة واضغط «أخذ الحضور»، واعرض الرمز على البروجكتر.</p></div>
-        <div class="card step"><div class="n">4</div><b>المسح بالكاميرا</b><p>يمسح الطالب الرمز بكاميرا هاتفه فتفتح صفحة الطالب. في أول مرة يسجّل دخوله بالرقم الامتحاني ورقم الهاتف كما في قائمة الشعبة، ثم يبقى حسابه على هذا الهاتف.</p></div>
+        <div class="card step"><div class="n">4</div><b>المسح بالكاميرا</b><p>يمسح الطالب الرمز بكاميرا هاتفه فتفتح صفحة الطالب. في أول مرة يدخل برقمه الامتحاني ورمزه الشخصي الذي سلّمته له، ثم يبقى حسابه مفتوحاً على هاتفه.</p></div>
       </div>
 
       <div class="grid-2" style="align-items:start">
@@ -1624,7 +1770,7 @@ import { examKey } from './core/arabic.js';
         <div class="card-head"><ic name="help"/><h3>أسئلة شائعة وحل المشاكل</h3></div>
         <div class="faq">
           <details open><summary>كيف يمنع النظام تصوير الرمز وإرساله لطالب غائب؟</summary>
-            <p>الرمز يتغير كل ثانيتين ويحمل توقيعاً سرياً مرتبطاً بالوقت، ولا يُقبل إلا الرمز الحديث (خلال ثوانٍ من ظهوره). كل اسم مرتبط بهاتف صاحبه، وكل هاتف يسجّل طالباً واحداً فقط في المحاضرة. عبر الإنترنت يبقى احتمال ضئيل أن يرسل طالب الرمز لزميل غائب في نفس اللحظة، لذلك أبقِ «مهلة قبول الرمز» قصيرة (8 ثوانٍ). أما مع الخادم المحلي فلا يستطيع التسجيل إلا من هو متصل بشبكة القاعة.</p></details>
+            <p>الرمز يتغير كل ثانيتين ويحمل توقيعاً سرياً مرتبطاً بالوقت، ولا يُقبل إلا الرمز الحديث (خلال ثوانٍ من ظهوره). ولا يدخل أحد بحساب طالب بدون رمزه الشخصي، وكل هاتف يسجّل طالباً واحداً فقط في المحاضرة. عبر الإنترنت يبقى احتمال ضئيل أن يرسل طالب الرمز لزميل غائب في نفس اللحظة، لذلك أبقِ «مهلة قبول الرمز» قصيرة (8 ثوانٍ). أما مع الخادم المحلي فلا يستطيع التسجيل إلا من هو متصل بشبكة القاعة.</p></details>
           <details><summary>ماذا يحدث إذا انقطع الإنترنت أثناء المحاضرة؟</summary>
             <p>تستمر صفحة الأستاذ بعرض الرمز المتغير. صفحة الطالب تحفظ المسح في الهاتف وترسله تلقائياً عند عودة الإنترنت، ويتحقق النظام من أن وقت المسح يطابق وقت ظهور الرمز. التسجيلات التي تصل بعد انتهاء المحاضرة بمدة تُعرض عليك للموافقة (يمكن تغيير ذلك من الإعدادات ← قواعد الحضور).</p></details>
           <details><summary>قاعة لا يوجد فيها إنترنت إطلاقاً</summary>
@@ -1633,10 +1779,14 @@ import { examKey } from './core/arabic.js';
             <p>1) تأكد أن الهاتف والحاسوب على نفس الشبكة. 2) عند أول تشغيل يسأل ويندوز عن السماح لـ Python بالشبكة: اختر «سماح» للشبكات الخاصة والعامة. إذا رفضتها سابقاً: لوحة التحكم ← جدار حماية Windows ← السماح لتطبيق ← فعّل Python للنوعين. 3) بعض شبكات الجامعات تمنع اتصال الأجهزة ببعضها، استخدم نقطة اتصال أو راوتر خاصاً بالقاعة. 4) إذا لم تفتح الصفحة اطلب من الطالب إيقاف بيانات الهاتف مؤقتاً.</p></details>
           <details><summary>عدد الطلاب كبير ونقطة الاتصال لا تقبل الجميع</summary>
             <p>نقطة الاتصال في ويندوز تقبل 8 أجهزة فقط، ونقطة اتصال الهاتف تقبل غالباً نحو 10 أجهزة. للشعب الكبيرة استخدم راوتر واي فاي عادياً (لا يحتاج اشتراك إنترنت) يتصل به الحاسوب والطلاب.</p></details>
+          <details><summary>كيف أعطي كل طالب رمزه الشخصي؟</summary>
+            <p>يُنشئ النظام الرموز تلقائياً عند إضافة القائمة. افتح الشعبة واضغط «طباعة الرموز الشخصية»: اطبع قصاصات تقصّها وتوزعها، أو نزّل ملف Excel وأرسل لكل طالب رمزه في محادثة خاصة. لا تنشر القائمة كاملة في مجموعة الطلاب. وإذا كان في قائمة العمادة عمود بعنوان «الرمز الشخصي» فسيُستخدم كما هو.</p></details>
           <details><summary>هل يستطيع الطالب تسجيل الخروج والدخول بحساب زميله؟</summary>
-            <p>لا. بعد أول حضور مقبول يختفي زر تسجيل الخروج من صفحة الطالب ويبقى حسابه على الهاتف حتى لو أغلق الموقع وفتحه من جديد. ويرفض النظام دخول أي طالب آخر من الهاتف نفسه، كما يرفض دخول الطالب من هاتف آخر، وذلك لدى كل الأساتذة الذين يفعّلون «ربط كل طالب بهاتف واحد».</p></details>
-          <details><summary>طالب غيّر هاتفه، أو يظهر له أن حسابه مرتبط بهاتف آخر</summary>
-            <p>افتح الشعبة واضغط أيقونة «السماح بهاتف جديد» بجانب اسم الطالب (أو من زر التعديل إذا لم يسجّل معك من قبل)، فيدخل من هاتفه الجديد ويرتبط به بعد أول حضور. وقبل ذلك تأكد أنه يفتح صفحة الطالب من المتصفح نفسه الذي سجّل منه أول مرة، فالمتصفح الآخر ووضع التصفح الخاص ومسح بيانات المتصفح يجعل الهاتف يبدو جديداً. وفي الآيفون تختلف أيقونة الشاشة الرئيسية عن متصفح Safari، وقد يمسح Safari بيانات الموقع إذا لم يُفتح مدة أسبوع، لذلك يُفضّل أن يضيف طلاب الآيفون الصفحة إلى الشاشة الرئيسية قبل أول حضور ويسجّلوا منها دائماً.</p></details>
+            <p>يحتاج إلى رمز زميله أولاً، وبعد تسجيل الخروج لا يستطيع أحد الدخول من ذلك الهاتف لمدة 15 دقيقة، ولا يستطيع هو الدخول من هاتف آخر خلالها. وحتى بعد انتهائها لا يسجّل الهاتف الواحد طالبين في المحاضرة نفسها، والرمز الذي مُسح أثناء الانتظار لا يُقبل تلقائياً بل يُعرض عليك. وإذا عرف أحد رمز زميله فأعطِ الطالب رمزاً جديداً.</p></details>
+          <details><summary>طالب نسي رمزه، أو يقول إن حسابه مفتوح على هاتف آخر</summary>
+            <p>اضغط أيقونة المفتاح بجانب اسمه في صفحة الشعبة لترى رمزه وتنسخه له. وإذا غيّر هاتفه أو مُسحت بيانات متصفحه فلديه طريقان: يدخل برمزه من الهاتف الجديد وينتظر 15 دقيقة حتى ينتقل حسابه، أو تعطيه «رمزاً جديداً» فيدخل به مباشرة ويتوقف الرمز القديم على الهاتف السابق.</p></details>
+          <details><summary>طلاب الآيفون يُطلب منهم الدخول مرة أخرى</summary>
+            <p>في الآيفون تختلف أيقونة الشاشة الرئيسية عن متصفح Safari، وقد يمسح Safari بيانات الموقع إذا لم يُفتح مدة أسبوع. لذلك يُفضّل أن يضيف طلاب الآيفون صفحة الطالب إلى الشاشة الرئيسية أولاً، ثم يدخلوا برمزهم من الأيقونة ويمسحوا رمز الحضور منها دائماً. وفي كل أنواع الهواتف: التصفح الخاص ومسح بيانات المتصفح يجعلان الهاتف يبدو جديداً، فيُطلب الدخول مرة أخرى.</p></details>
           <details><summary>طالب ليس لديه هاتف</summary>
             <p>في شاشة أخذ الحضور اضغط على اسمه في القائمة لتسجيله حاضراً يدوياً. ويمكنك تعديل أي حالة لاحقاً من صفحة المحاضرة.</p></details>
           <details><summary>استخدام شاشة عرض ثانية (بروجكتر)</summary>

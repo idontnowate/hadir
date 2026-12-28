@@ -113,6 +113,13 @@ ul { list-style: none; }
 .login-lead { color: var(--text-2); font-size: 14px; margin: 4px 0 18px; line-height: 1.7; }
 .login-card .btn.ghost { margin-top: 6px; }
 .login-help { margin-top: 14px; }
+.input.code { letter-spacing: .12em; }
+.link { display: block; margin: -10px 0 12px; color: var(--primary); font-weight: 700; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
+.wait-card { padding: 22px 18px 18px; margin-bottom: 16px; text-align: center; }
+.wait-card h2 { font-size: 20px; font-weight: 900; line-height: 1.5; }
+.wait-card p { color: var(--text-2); font-size: 14px; line-height: 1.7; margin-top: 4px; }
+.wait-clock { font-size: 52px; font-weight: 900; line-height: 1.2; margin-top: 12px; color: var(--pending); font-variant-numeric: tabular-nums; }
+.wait-card .btn { margin-top: 12px; }
 .features { margin-top: 22px; display: grid; gap: 12px; }
 .features li { display: flex; gap: 12px; align-items: center; }
 .features .f-ic { width: 42px; height: 42px; border-radius: 14px; background: #fff; color: var(--primary); display: grid; place-items: center; box-shadow: var(--shadow); flex: none; }

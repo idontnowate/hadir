@@ -1,10 +1,10 @@
 /*
- * قواعد تسجيل الحضور: حداثة الرمز، سياسة التسجيل بدون اتصال، التعرف على الطالب برقمه الامتحاني ورقم هاتفه
- * (كما في قائمة الشعبة)، ربط كل طالب بهاتف واحد، وطالب واحد لكل هاتف في المحاضرة.
- * تعمل داخل متصفح الأستاذ: الخادم (السحابي أو المحلي) يستلم المسح فقط، والأستاذ يقرر.
+ * قواعد تسجيل الحضور: حداثة الرمز، سياسة التسجيل بدون اتصال، التعرف على الطالب من الحساب المفتوح على هاتفه
+ * (الرقم الامتحاني والرمز الشخصي كما في قائمة الشعبة)، وطالب واحد لكل هاتف في المحاضرة.
+ * تعمل داخل متصفح الأستاذ: الخادم (السحابي أو المحلي) يستلم المسح ويختمه بحساب الهاتف، والأستاذ يقرر.
  */
 import { verifyToken, stepAt, stepStart } from './tokens.js';
-import { examKey, phoneKey } from './arabic.js';
+import { examKey } from './arabic.js';
 import { cleanText, sectionLabel } from './util.js';
 import { PRESENT } from './model.js';
 
@@ -15,12 +15,10 @@ export const MESSAGES = {
   EXPIRED: 'انتهت صلاحية الرمز لأنه يتغير كل بضع ثوانٍ. امسح الرمز الظاهر على الشاشة الآن',
   CLOSED: 'انتهى وقت تسجيل الحضور لهذه المحاضرة',
   PAUSED: 'تسجيل الحضور متوقف مؤقتاً من قبل الأستاذ',
-  LOGIN_REQUIRED: 'سجّل دخولك أولاً بالرقم الامتحاني ورقم الهاتف. إذا لم تظهر صفحة الدخول فأغلق صفحة الطالب وافتحها من جديد',
+  LOGIN_REQUIRED: 'سجّل دخولك أولاً بالرقم الامتحاني ورمزك الشخصي. إذا لم تظهر خانة الرمز فأغلق صفحة الطالب وافتحها من جديد',
+  NEED_CODE: 'رمزك الشخصي تغيّر لدى الأستاذ. أدخل الرمز الجديد الذي أعطاك إياه',
   NOT_LISTED: 'رقمك الامتحاني غير موجود في قائمة هذه الشعبة. تأكد من الرقم، أو راجع الأستاذ لإضافتك',
   OTHER_SECTION: 'رقمك الامتحاني مسجّل في {section} وليس في هذه الشعبة. تأكد أنك تمسح رمز شعبتك',
-  WRONG_PHONE: 'رقم الهاتف لا يطابق المسجّل مع رقمك الامتحاني في قائمة الأستاذ. تأكد من بيانات الدخول، أو راجع الأستاذ لتصحيحه',
-  BOUND_OTHER: 'حسابك مرتبط لدى هذا الأستاذ بهاتف آخر سجّلت منه أول مرة. إذا كان هذا هاتفك نفسه فافتح الصفحة من المتصفح أو الأيقونة التي سجّلت منها، وإذا غيّرت هاتفك فاطلب من الأستاذ السماح بهاتف جديد',
-  DEVICE_BOUND_OTHER: 'هذا الهاتف مرتبط بطالب آخر ({name}) لدى هذا الأستاذ. سجّل حضورك من هاتفك أنت',
   DEVICE_USED: 'تم تسجيل طالب آخر من هذا الهاتف في هذه المحاضرة',
   IP_USED: 'تم تسجيل طالب آخر من هذا الجهاز في هذه المحاضرة',
   OFFLINE_REJECTED: 'الأستاذ لا يقبل التسجيل بدون اتصال. يجب أن يكون هاتفك متصلاً لحظة المسح',
@@ -41,15 +39,9 @@ export const SUCCESS = {
 
 // "smart" offline policy: scans that reach the server this long after the lecture ended need approval.
 const SMART_AFTER_END_MS = 3 * 60_000;
-
-/**
- * Is this student linked to another phone? In the hall network a phone has a separate id for each address of the
- * teacher's PC, so a link made through another address says nothing about this phone.
- */
-const boundElsewhere = (st, ch, deviceId, host) => {
-  const b = st.devices && st.devices[ch];
-  return !!(b && b.id && b.id !== deviceId && (!b.host || !host || b.host === host));
-};
+// A code can be scanned before signing in (with the phone's camera app). When the sign-in comes this long after the scan
+// the teacher decides, and also when nobody was allowed to sign in at that time (auth.free: until when).
+const SIGN_IN_AFTER_SCAN_MS = 10 * 60_000;
 
 export class Evaluator {
   /** td: TeacherData; onRecord({sessionId, studentId, record}) is called for every new mark. */
@@ -126,34 +118,29 @@ export class Evaluator {
   }
 
   /**
-   * The student a scan belongs to: the exam number and phone the student signed in with must match the list
-   * of this lecture's section (a student listed without a phone is recognised by the exam number alone).
+   * The student a scan belongs to. `auth` is the account that is open on the phone: the server that received the scan
+   * writes it, never the phone. The exam number and the personal code must both match the list of this lecture's
+   * section: lists numbered 1, 2, 3... in each section have other students with the same number.
    */
-  identify(session, { ch, deviceId, host, exam, phone }) {
+  identify(session, auth) {
     const td = this.td;
-    const ek = examKey(exam);
-    if (!ek) return { error: this.fail('LOGIN_REQUIRED') };
+    const ek = examKey(auth?.ex);
+    const ck = examKey(auth?.code);
+    if (!ek || !ck) return { error: this.fail('LOGIN_REQUIRED') };
     const listed = td.studentsOf(session.sectionId);
     if (!listed.length) return { error: this.fail('EMPTY_SECTION') };
-    const same = listed.filter((s) => s.studentNo && examKey(s.studentNo) === ek);
-    if (!same.length) {
-      const other = td.d.students.find((s) => s.studentNo && examKey(s.studentNo) === ek);
-      if (other) return { error: this.fail('OTHER_SECTION', { section: sectionLabel(td.getSection(other.sectionId)) }) };
-      return { error: this.fail('NOT_LISTED') };
-    }
-    const pk = phoneKey(phone);
-    const student = same.find((s) => phoneKey(s.phone) && phoneKey(s.phone) === pk) || same.find((s) => !phoneKey(s.phone));
-    if (!student) return { error: this.fail('WRONG_PHONE') };
-    if (td.settings.deviceBinding && deviceId) {
-      // a student in two sections of this teacher uses the same phone in both
-      if (td.entriesOf(student).some((s) => boundElsewhere(s, ch, deviceId, host))) return { error: this.fail('BOUND_OTHER') };
-      const other = td.otherOnDevice(ch, deviceId, student);
-      if (other) return { error: this.fail('DEVICE_BOUND_OTHER', { name: other.name }) };
-    }
-    return { student };
+    const number = (s) => examKey(s.studentNo) === ek;
+    const account = (s) => number(s) && examKey(s.code) === ck;
+    const student = listed.find(account);
+    if (student) return { student };
+    const other = td.d.students.find(account);
+    if (!other && listed.some(number)) return { error: this.fail('NEED_CODE') }; // the teacher gave a new code
+    const elsewhere = other || td.d.students.find(number);
+    if (elsewhere) return { error: this.fail('OTHER_SECTION', { section: sectionLabel(td.getSection(elsewhere.sectionId)) }) };
+    return { error: this.fail('NOT_LISTED') };
   }
 
-  mark(session, student, { status, method, reason, ch, deviceId, host, ip, now, bind }) {
+  mark(session, student, { status, method, reason, ch, deviceId, ip, now }) {
     const td = this.td;
     const prev = td.getRecord(session.id, student.id);
     if (prev && (PRESENT.has(prev.status) || (prev.status === 'pending' && status === 'pending'))) {
@@ -165,13 +152,12 @@ export class Evaluator {
     }
     if (ch === 'lan' && td.settings.webIpCheck && ip) {
       // the same network address as another student: one phone used for two students (two browsers),
-      // or a hall router that shows every phone with one address. The teacher decides; the phone is not linked.
+      // or a hall router that shows every phone with one address. The teacher decides.
       const other = td.findRecordBy(session.id, 'ip', ip);
       if (other && other.studentId !== student.id) {
         const o = td.getStudent(other.studentId);
         status = 'pending';
         reason = `${SAME_IP}${o ? o.name : 'طالب آخر'}`;
-        bind = false;
         if (prev && prev.status === 'pending') return { record: prev, already: true };
       }
     }
@@ -179,7 +165,6 @@ export class Evaluator {
     if (ip) rec.ip = ip;
     if (status === 'pending' && reason) rec.reason = reason;
     td.setRecord(session.id, student.id, rec);
-    if (bind && td.settings.deviceBinding && deviceId) td.bindDevice(student, ch, deviceId, now, host);
     this.onRecord({ sessionId: session.id, studentId: student.id, record: rec });
     return { record: rec, already: false };
   }
@@ -189,7 +174,7 @@ export class Evaluator {
     return {
       ok: true,
       result,
-      student: { id: student.id, name: student.name },
+      student: { name: student.name },
       ...this.context(session),
       at: record.at,
       message: SUCCESS[result] || SUCCESS.present,
@@ -217,13 +202,19 @@ export class Evaluator {
     const ctx = this.context(session);
     const ev = this.evaluate(session, step, { queued: !!b.queued, scannedAt: Number(b.scannedAt), sentAt: Number(b.sentAt), via: ch }, now);
     if (ev.error) return { ...ev.error, ...ctx };
-    const host = ch === 'lan' ? cleanText(b.host, 60) : '';
-    const id = this.identify(session, { ch, deviceId, host, exam: cleanText(b.ex, 40), phone: cleanText(b.ph, 30) });
+    const id = this.identify(session, b.auth);
     if (id.error) return { ...id.error, ...ctx };
-    const r = this.mark(session, id.student, { ...ev, ch, deviceId, host, ip, now, bind: true });
+    const shownAt = stepStart(session, step);
+    const signedInAfter = Number(b.auth.at) - shownAt;
+    if (shownAt < Number(b.auth.free)) {
+      ev.status = 'pending';
+      ev.reason = 'مسح الرمز أثناء الانتظار 15 دقيقة (بعد تسجيل خروج أو نقل الحساب من هاتف آخر)';
+    } else if (signedInAfter > SIGN_IN_AFTER_SCAN_MS) {
+      ev.status = 'pending';
+      ev.reason = `سجّل الدخول على هذا الهاتف بعد المسح بـ ${Math.round(signedInAfter / 60_000)} دقيقة`;
+    }
+    const r = this.mark(session, id.student, { ...ev, ch, deviceId, ip, now });
     if (r.error) return { ...r.error, ...ctx };
-    // the student's phone keeps the account (no sign-out) once it is linked here
-    const bound = this.td.settings.deviceBinding && id.student.devices?.[ch]?.id === deviceId;
-    return { ...this.success(session, id.student, r.record, r.already), bound };
+    return this.success(session, id.student, r.record, r.already);
   }
 }

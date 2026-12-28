@@ -1,6 +1,7 @@
 /* تصدير سجلات الحضور إلى Excel واستيراد أسماء الطلاب (مكتبة ExcelJS تُحمَّل عند الحاجة فقط). */
 import { cleanText, sectionLabel } from './core/util.js';
 import { toLatinDigits } from './core/arabic.js';
+import { cleanCode } from './core/model.js';
 
 let lib = null;
 function loadExcel() {
@@ -51,6 +52,8 @@ const NAME_HEAD = /(^|[\s_\-/(])(ال)?اسم($|[\s_\-/)])|\bname\b/i;
 const PHONE_HEAD = /(هاتف|الهاتف|موبايل|الموبايل|جوال|الجوال|تلفون|تليفون|phone|mobile|tel\b)/i;
 const EXAM_HEAD = /(امتحان|exam)/i;
 const NO_HEAD = /(رقم|الرقم|\bid\b|\bno\b|number|كود)/i;
+const SECRET_HEAD = /(رمز|كود)[\s_-]*(ال)?(شخصي|سري|دخول)|رقم[\s_-]*(ال)?سري|كلمة[\s_-]*(ال)?(مرور|سر)|passw|passcode|\bpin\b/i;
+const CODE_HEAD = /(^|[\s_\-/(])(ال)?(رمز|كود)($|[\s_\-/)])|\bcode\b/i;
 const SEQ_HEAD = /^(ت|م|#|ر\.?ت|تسلسل|التسلسل|seq)$/i;
 
 /** Strip "1-", "١)", "3." numbering in front of a pasted name. */
@@ -75,7 +78,10 @@ function tidyPhone(s) {
   return /^7\d{9}$/.test(d) ? `0${d}` : d;
 }
 
-/** Pick the name, exam number and phone columns from a grid of rows (array of arrays of strings). */
+/**
+ * Pick the name, exam number, phone and personal code columns from a grid of rows (array of arrays of strings).
+ * The code is taken only from a column that says so in its heading.
+ */
 function rowsToStudents(rows) {
   rows = rows.map((r) => r.map((c) => cleanText(c, 200))).filter((r) => r.some((c) => c));
   if (!rows.length) return [];
@@ -88,11 +94,16 @@ function rowsToStudents(rows) {
   let nameCol = -1;
   let noCol = -1;
   let phoneCol = -1;
+  let codeCol = -1;
   if (header) {
+    const find = (re) => header.findIndex((c, i) => ![nameCol, phoneCol, noCol, codeCol].includes(i) && re.test(c) && !SEQ_HEAD.test(c.trim()));
     nameCol = header.findIndex((c) => NAME_HEAD.test(c) && !PHONE_HEAD.test(c));
-    phoneCol = header.findIndex((c, i) => i !== nameCol && PHONE_HEAD.test(c));
-    noCol = header.findIndex((c, i) => i !== nameCol && i !== phoneCol && EXAM_HEAD.test(c));
-    if (noCol < 0) noCol = header.findIndex((c, i) => i !== nameCol && i !== phoneCol && NO_HEAD.test(c) && !SEQ_HEAD.test(c.trim()));
+    phoneCol = find(PHONE_HEAD);
+    noCol = find(EXAM_HEAD);
+    codeCol = find(SECRET_HEAD);
+    if (noCol < 0) noCol = find(NO_HEAD);
+    // just "code": the student's number when the list has no other number
+    if (codeCol < 0 && noCol >= 0) codeCol = find(CODE_HEAD);
   }
   if (nameCol < 0) {
     // Column with the most name-like, longest text.
@@ -111,7 +122,7 @@ function rowsToStudents(rows) {
   const filled = (c) => body.map((r) => r[c] || '').filter(Boolean);
   if (phoneCol < 0) {
     for (let c = 0; c < width; c++) {
-      if (c === nameCol || c === noCol) continue;
+      if (c === nameCol || c === noCol || c === codeCol) continue;
       const vals = filled(c);
       if (vals.length >= Math.max(1, body.length * 0.3) && vals.filter(looksLikePhone).length >= vals.length * 0.7) { phoneCol = c; break; }
     }
@@ -119,7 +130,7 @@ function rowsToStudents(rows) {
   if (noCol < 0) {
     // A number-looking column (not a 1,2,3 sequence, not the phones).
     for (let c = 0; c < width; c++) {
-      if (c === nameCol || c === phoneCol) continue;
+      if (c === nameCol || c === phoneCol || c === codeCol) continue;
       const vals = filled(c).map(toLatinDigits);
       if (vals.length < Math.max(1, body.length * 0.5)) continue;
       const idLike = vals.filter((v) => /^[A-Za-z0-9\-/]{3,}$/.test(v));
@@ -127,6 +138,9 @@ function rowsToStudents(rows) {
       if (idLike.length >= vals.length * 0.8 && !isSeq) { noCol = c; break; }
     }
   }
+  // personal codes differ from student to student; "department code" and the like do not
+  const codes = codeCol >= 0 ? filled(codeCol).map(cleanCode) : [];
+  if (new Set(codes).size < codes.length * 0.9) codeCol = -1;
   const out = [];
   for (const r of body) {
     const name = stripNumbering(r[nameCol] || '');
@@ -135,6 +149,7 @@ function rowsToStudents(rows) {
       name,
       studentNo: noCol >= 0 ? toLatinDigits(r[noCol] || '').trim() : '',
       phone: phoneCol >= 0 ? tidyPhone(r[phoneCol]) : '',
+      ...(codeCol >= 0 && cleanCode(r[codeCol]) ? { code: cleanCode(r[codeCol]) } : {}),
     });
   }
   return out;
@@ -363,6 +378,36 @@ async function exportSession({ td, account, session }) {
   return toBlob(wb);
 }
 
+/** The personal codes to hand out: one worksheet per section. */
+async function exportCodes({ td, account, sections, url }) {
+  const ExcelJS = await loadExcel();
+  const wb = new ExcelJS.Workbook();
+  const used = new Set();
+  for (const section of sections) {
+    const students = td.studentsOf(section.id);
+    const ws = wb.addWorksheet(safeSheetName(`${section.shift === 'morning' ? 'صباحي' : 'مسائي'} - ${section.name}`, used), {
+      views: [{ rightToLeft: true, state: 'frozen', ySplit: 4 }],
+      pageSetup: { orientation: 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
+    });
+    // numbers and codes as text, so that Excel shows them as they are
+    ws.getColumn(3).numFmt = '@';
+    ws.getColumn(4).numFmt = '@';
+    titleRows(ws, `الرموز الشخصية - مادة ${account.subject} - ${sectionLabel(section)}`, [url && `صفحة الطالب: ${url}`, 'سلّم كل طالب رمزه وحده'].filter(Boolean).join('   |   '), 4);
+    styleHeader(ws.addRow(['ت', 'الاسم', 'الرقم الامتحاني', 'الرمز الشخصي']));
+    students.forEach((st, i) => {
+      const row = ws.addRow([i + 1, st.name, st.studentNo || '', st.code || '']);
+      row.height = 22;
+      row.eachCell({ includeEmpty: true }, (cell, col) => {
+        cell.border = BORDER;
+        cell.font = { name: 'Arial', size: col === 4 ? 13 : 11, bold: col === 4 };
+        cell.alignment = { horizontal: col === 2 ? 'right' : 'center', vertical: 'middle' };
+      });
+    });
+    [6, 38, 20, 20].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+  }
+  return toBlob(wb);
+}
+
 async function writeTemplate() {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
@@ -380,4 +425,4 @@ async function writeTemplate() {
   return toBlob(wb);
 }
 
-export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, writeTemplate, STATUS_TEXT, METHOD_TEXT };
+export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, exportCodes, writeTemplate, STATUS_TEXT, METHOD_TEXT };

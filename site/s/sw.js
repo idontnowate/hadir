@@ -4,7 +4,7 @@
  * (Background Sync) حتى لو أغلق الطالب الصفحة.
  */
 importScripts('../version.js', 'outbox.js');
-const CACHE = `hadir-student-${self.HADIR_BUILD}`;
+const CACHE = `hadir-student-v3-${self.HADIR_BUILD}`; // v3: the pages with personal codes
 const ASSETS = [
   './', 'index.html', 'student.css', 'student.js', 'icons.js', 'outbox.js', 'scanner.js', 'qr-worker.js', 'manifest.webmanifest',
   '../config.js', '../vendor/jsQR.min.js',
@@ -22,10 +22,24 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k.startsWith('hadir-student-') && k !== CACHE) await caches.delete(k);
+    const old = (await caches.keys()).filter((k) => k.startsWith('hadir-student-') && k !== CACHE);
+    for (const k of old) await caches.delete(k);
     await self.clients.claim();
+    if (old.some((k) => !k.startsWith('hadir-student-v3-'))) await reopenPages();
   })());
 });
+
+/**
+ * Pages from before the personal codes are open from the old copy, where nobody can sign in any more: open them again.
+ * The address keeps the attendance code it was opened with. Not awaited: the page is served only when this worker is active.
+ */
+async function reopenPages() {
+  for (const c of await self.clients.matchAll({ type: 'window' })) {
+    const url = new URL(c.url);
+    url.search = '?v=3'; // the same address with another # would not load the page again
+    c.navigate(url.href).catch(() => {});
+  }
+}
 
 const fromCache = (req) => caches.open(CACHE).then((c) => c.match(req, { ignoreSearch: true }));
 
@@ -93,8 +107,8 @@ self.addEventListener('sync', (e) => {
   if (e.tag !== 'hadir-outbox') return;
   e.waitUntil((async () => {
     const r = await self.HadirOutbox.flush();
-    if (r.changed.length) await tellPages(r);
-    // no connection yet, or the page is still sending: the browser tries again later
-    if (r.offline || r.sending) throw new Error('retry later');
+    if (r.changed.length || r.account) await tellPages(r);
+    // no connection yet, the page is still sending, or nobody can sign in yet: the browser tries again later
+    if (r.offline || r.sending || r.later) throw new Error('retry later');
   })());
 });
