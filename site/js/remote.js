@@ -41,7 +41,7 @@ export function errorText(code, extra = {}) {
 export const isOffline = (e) => !!e && (e.code === 'OFFLINE' || e.code === 'SERVER');
 
 export class Remote {
-  /** kind: 'cloud' (Supabase) or 'local' (server.py). */
+  /** kind: 'cloud' (Supabase), or 'local' and 'server' (server.py in a hall, or for a whole university). */
   constructor({ id, kind, url, key }) {
     this.id = id;
     this.kind = kind;

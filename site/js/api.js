@@ -25,7 +25,9 @@ const DEMO = /[?&]demo(?=[&=]|$)/.test(location.search);
 const demoServer = () => import('./demo.js');
 const demo = DEMO ? { id: MODE, kind: 'demo', online: true, rpc: async (fn, p) => (await demoServer()).rpc(fn, p) } : null;
 if (DEMO) inMemory();
-const cloud = demo ? (MODE === 'cloud' ? demo : null) : CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
+const cloud = demo ? (MODE === 'cloud' ? demo : null) 
+  : CFG.server ? new Remote({ id: 'cloud', kind: 'server', url: new URL('.', location.href).href }) // the site on a server of the university (server.py --public)
+  : CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
 const local = MODE === 'local' ? demo || new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
 const primary = MODE === 'local' ? local : cloud;
 

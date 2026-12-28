@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0b3733">
+<meta name="description" content="كيف يعمل نظام الحضور «حاضر»، ومن يرى ماذا، وما الذي يُحفظ عن الطالب وأين">
+<title>عن حاضر: كيف يعمل وماذا يحفظ</title>
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="stylesheet" href="css/about.css">
+</head>
+<body>
+<a class="skip" href="#main">إلى المحتوى</a>
+<header class="hero">
+  <div class="wrap bar">
+    <a class="logo" href="./"><img src="assets/logo.svg" alt="" width="40" height="40"><b>حاضر</b></a>
+    <nav aria-label="صفحات النظام"><a href="./">صفحة الأستاذ</a><a href="s/">صفحة الطالب</a></nav>
+  </div>
+  <div class="wrap lead">
+    <div class="say">
+      <h1>كيف يعرف «حاضر» من جلس في القاعة فعلاً</h1>
+      <p>الرمز على شاشة القاعة يتغيّر كل ثانيتين، ولا يُقبل بعد 8 ثوانٍ من ظهوره. من يصوّره ويرسله إلى زميله يرسل رمزاً منتهياً.</p>
+      <p class="acts"><a class="btn" href="./?demo">جرّب النظام بلا حساب</a><a class="btn line" href="s/?demo">صفحة طالب للتجربة</a></p>
+    </div>
+    <figure class="race">
+      <div class="scene">
+        <div class="screen"><div class="code" id="code"></div><div class="bar2"><i id="turn"></i></div><span>شاشة القاعة</span></div>
+        <div class="phone" id="phone"><div class="case"><div class="code" id="photo"></div><b id="verdict">تُرسل الصورة…</b></div><span>هاتف الغائب</span></div>
+      </div>
+      <div class="track" aria-hidden="true"><i id="age"></i><em></em></div>
+      <div class="ticks" aria-hidden="true"><span>صوّر الرمز</span><span>8 ثوانٍ: ينتهي</span><span>فتح الصورة</span></div>
+      <figcaption>الرمز هنا حيّ. امسحه بكاميرا هاتفك ليخبرك كم كان عمره، ثم امسح الصورة التي بجانبه.</figcaption>
+    </figure>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+  <section class="wrap">
+    <h2>من القائمة الرسمية إلى كتاب الإنذار</h2>
+    <ol class="steps">
+      <li>
+        <div><h3>القسم يضع القوائم، والأستاذ يسلّم الرموز</h3>
+          <p>تُرفع قائمة كل شعبة من ملف Excel كما هي: الاسم والرقم الامتحاني. ينشئ النظام لكل طالب رمزاً شخصياً، يدخل به من هاتفه مرة واحدة ولا يثبّت أي تطبيق.</p></div>
+        <img src="assets/about-lists.webp" width="1200" height="750" loading="lazy" alt="صفحة القسم وفيها القوائم الرسمية للمراحل والشعب">
+      </li>
+      <li>
+        <div><h3>الأستاذ يعرض الرمز، والطلبة يمسحونه</h3>
+          <p>يظهر اسم كل طالب على شاشة الأستاذ لحظة مسحه. ومن لا يحمل هاتفاً يسجّله الأستاذ بضغطة على اسمه، ويستطيع تصحيح أي حالة لاحقاً.</p></div>
+        <img src="assets/about-live.webp" width="1200" height="750" loading="lazy" alt="شاشة أخذ الحضور: الرمز المتغيّر وعدد الحاضرين وأسماء من سجّلوا">
+      </li>
+      <li>
+        <div><h3>النظام يحسب الغياب ويجهّز الوثائق</h3>
+          <p>تُحسب النسبة من المحاضرات المقررة للفصل، بحدود التنبيه والإنذار والرسوب التي يضعها القسم. وتُطبع السجلات والقوائم والكتب برأس الجامعة وأماكن التواقيع.</p></div>
+        <img src="assets/about-letters.webp" width="1200" height="750" loading="lazy" alt="كتاب إنذار بالغياب جاهز للطباعة والتوقيع">
+      </li>
+    </ol>
+  </section>
+
+  <section class="wrap">
+    <h2>من يرى ماذا</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="جدول الصلاحيات">
+      <table>
+        <thead><tr><td></td><th scope="col">أستاذ المادة</th><th scope="col">إدارة القسم</th><th scope="col">الطالب</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">حضور الشعبة</th><td>يأخذه ويعدّله</td><td>تراه ولا تعدّله</td><td>يرى حضوره وحده</td></tr>
+          <tr><th scope="row">القوائم الرسمية</th><td>يأخذها من القسم، أو يضيف قوائمه</td><td>تضعها وتحدّثها</td><td>لا يراها</td></tr>
+          <tr><th scope="row">حدود الغياب</th><td>تُطبَّق عليه حدود القسم</td><td>تضعها لكل الأساتذة</td><td>يرى نسبته وكم بقي له</td></tr>
+          <tr><th scope="row">الرموز الشخصية</th><td>يطبعها ويبدّلها لطلبته</td><td>تُنشأ مع قوائمها، ولا ترى ما أنشأه الأستاذ</td><td>يعرف رمزه وحده</td></tr>
+          <tr><th scope="row">ملاحظات الأستاذ على الطالب</th><td>له وحده</td><td>لا تراها</td><td>لا يراها</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>لا يرى أستاذ بيانات أستاذ آخر. ولا ينضم أحد إلى القسم إلا بعد أن تقبله إدارته، ويستطيع أن يغادره متى شاء.</p>
+  </section>
+
+  <section class="wrap" id="privacy">
+    <h2>ما الذي يُحفظ عن الطالب</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="جدول البيانات المحفوظة">
+      <table>
+        <thead><tr><th scope="col">المعلومة</th><th scope="col">لماذا</th><th scope="col">كم تبقى</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">الاسم والرقم الامتحاني</th><td>لمطابقة صاحب الهاتف مع القائمة</td><td>حتى يحذفها الأستاذ أو القسم</td></tr>
+          <tr><th scope="row">رقم الهاتف</th><td>اختياري، ولا يُستخدم في الدخول ولا في الحضور</td><td>حتى يُحذف</td></tr>
+          <tr><th scope="row">الرمز الشخصي</th><td>يدخل به الطالب إلى صفحته</td><td>حتى يُبدَّل أو تُحذف القائمة</td></tr>
+          <tr><th scope="row">حالة كل محاضرة ووقت التسجيل</th><td>للسجل ونسبة الغياب</td><td>حتى يبدأ الأستاذ فصلاً جديداً</td></tr>
+          <tr><th scope="row">بصمة رقم عشوائي للهاتف</th><td>حتى لا يسجّل الهاتف الواحد طالبين. لا تدل على رقم الهاتف ولا نوعه</td><td>مع سجل المحاضرة</td></tr>
+          <tr><th scope="row">المسح المُرسل من الهاتف</th><td>ينتظر قرار صفحة الأستاذ</td><td>ثلاثة أيام بعد الجواب، و45 يوماً على الأكثر</td></tr>
+          <tr><th scope="row">عنوان الشبكة (IP)</th><td>لإيقاف من يخمّن الرموز</td><td>نحو يوم. وفي القاعة التي تعمل بلا إنترنت يُحفظ عنوان الهاتف داخل شبكتها مع السجل</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="two">
+      <div><h3>ما لا يُجمع</h3>
+        <p>لا موقع جغرافي ولا صور ولا جهات اتصال. تقرأ الكاميرا الرمز داخل الهاتف، ولا تُرسل منها أي صورة. ولا توجد في الصفحات إعلانات ولا أدوات تتبّع ولا ملفات من مواقع أخرى.</p></div>
+      <div><h3>كيف يُحمى</h3>
+        <p>كلمات مرور الأساتذة محفوظة ببصمتها فقط، فلا يستطيع أحد قراءتها. ولا يصل أحد إلى الجداول مباشرة، بل عبر دوال تتحقق من صاحب الطلب في كل مرة. ومحاولات التخمين محدودة. وحذف الحساب يحذف شعبه وطلبته وسجلاته من الخادم في الحال.</p></div>
+      <div data-when="cloud"><h3>أين تُحفظ</h3>
+        <p>هذا الموقع على GitHub Pages، وبياناته في قاعدة بيانات على خدمة Supabase خارج الجامعة. وتبقى نسخة في متصفح الأستاذ ليعمل بلا إنترنت، وتُمسح عند تسجيل الخروج. وتستطيع الجامعة تشغيل النظام كله على خادمها، كما في القسم التالي.</p></div>
+      <div data-when="server" hidden><h3>أين تُحفظ</h3>
+        <p>على هذا الخادم وحده، ولا تُرسل إلى أي جهة أخرى. وتبقى نسخة في متصفح الأستاذ ليعمل بلا إنترنت، وتُمسح عند تسجيل الخروج.</p></div>
+    </div>
+  </section>
+
+  <section class="wrap">
+    <h2>أين يعمل</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="جدول طرق التشغيل">
+      <table>
+        <thead><tr><td></td><th scope="col">الموقع على الإنترنت</th><th scope="col">حاسوب الأستاذ في القاعة</th><th scope="col">خادم الجامعة</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">يناسب</th><td>التجربة والاستخدام اليومي</td><td>قاعات بلا إنترنت</td><td>الاعتماد الرسمي لقسم أو كلية</td></tr>
+          <tr><th scope="row">البيانات</th><td>خارج الجامعة، على Supabase</td><td>على الحاسوب نفسه</td><td>داخل الجامعة</td></tr>
+          <tr><th scope="row">يحتاج</th><td>متصفحاً فقط</td><td>برنامج Python وشبكة واي فاي في القاعة</td><td>خادماً صغيراً، وعنواناً له شهادة HTTPS</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>الصفحات نفسها في الطرق الثلاث. خطوات التشغيل على خادم الجامعة في <a href="https://github.com/idontnowate/hadir/blob/main/HOSTING.md" rel="noopener">دليل الاستضافة</a>، والكود كله منشور <a href="https://github.com/idontnowate/hadir" rel="noopener">على GitHub</a> لمن يريد مراجعته.</p>
+  </section>
+
+  <section class="wrap">
+    <h2>ما لا يستطيع النظام منعه</h2>
+    <dl class="limits">
+      <div><dt>طالب يعطي رمزه الشخصي لزميله بإرادته</dt><dd>يستطيع الزميل عندها أن يدخل بحسابه من هاتف ثانٍ. لذلك يظهر عدد الحاضرين بخط كبير على الشاشة: قارنه بعدد الجالسين.</dd></div>
+      <div><dt>إرسال رابط الرمز خلال ثوانٍ</dt><dd>من يرسل الرابط نفسه، لا صورته، إلى زميل ينتظره قد يسبق نهاية المهلة. تستطيع تقصير المهلة من الإعدادات، وفي القاعة التي تعمل بشبكتها المحلية لا يسجّل إلا من هو داخلها.</dd></div>
+      <div><dt>القرار يبقى للكلية</dt><dd>يحسب النظام النسبة ويجهّز الكتاب، أما قبول العذر وإصدار الإنذار والرسوب بالغياب فمن صلاحية القسم ومجلس الكلية.</dd></div>
+    </dl>
+  </section>
+
+  <section class="wrap">
+    <h2>أسئلة تتكرر</h2>
+    <div class="faq">
+      <details><summary>ماذا لو انقطع الإنترنت أثناء المحاضرة؟</summary><p>يستمر الرمز بالتغيّر على شاشة الأستاذ. يحفظ هاتف الطالب المسح ووقته، ويرسله وحده عند عودة الاتصال، ويتحقق النظام من أن الوقت يطابق وقت ظهور الرمز.</p></details>
+      <details><summary>طالب بلا هاتف ذكي، أو نفدت بطاريته؟</summary><p>يسجّله الأستاذ من القائمة بضغطة واحدة. وللمحاضرة التي لا كهرباء فيها ورقة توقيع يدوية تُطبع مسبقاً، ثم تُدخل لاحقاً.</p></details>
+      <details><summary>هل يثبّت الطالب تطبيقاً؟</summary><p>لا. كاميرا الهاتف تفتح صفحة الطالب مباشرة، ويمكنه إضافتها إلى الشاشة الرئيسية لتعمل كتطبيق.</p></details>
+      <details><summary>طالب يعترض على غيابه؟</summary><p>يرى في صفحته كل محاضرة وحالته فيها ونسبته الآن، فيراجع أستاذه وهو يعرف التاريخ. ويستطيع الأستاذ تغيير الحالة أو كتابة العذر، فتتغير النسبة في كل مكان.</p></details>
+      <details><summary>ماذا لو أراد القسم إيقاف النظام؟</summary><p>كل السجلات تُصدَّر إلى Excel في أي وقت، ومع كل حساب زر لنسخة احتياطية كاملة. ثم يُحذف الحساب أو القسم فتُحذف بياناته.</p></details>
+    </div>
+  </section>
+</main>
+<footer><div class="wrap"><span>حاضر، نظام تسجيل حضور الطلبة</span><a href="./?demo">تجربة النظام</a><a href="./">صفحة الأستاذ</a><a href="s/">صفحة الطالب</a></div></footer>
+<script src="config.js"></script>
+<script type="module" src="js/about.js"></script>
+</body>
+</html>

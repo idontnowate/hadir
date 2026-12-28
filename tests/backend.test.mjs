@@ -1,6 +1,7 @@
 // نفس الاختبارات تُشغَّل على الخادمين: Supabase (عبر PostgREST) والخادم المحلي (server.py)
 //   BACKEND=supabase PGRST_URL=http://localhost:54330 node --test tests/backend.test.mjs
 //   BACKEND=local node --test tests/backend.test.mjs
+//   BACKEND=local PUBLIC=1 node --test tests/backend.test.mjs      (خادم الجامعة: server.py --public)
 // الانتظار 15 دقيقة بعد تسجيل الخروج يُختصر إلى ثوانٍ: الخادم المحلي بالخيار --wait-minutes، وقاعدة الاختبار بهذا الأمر:
 //   create or replace function hadir__wait() returns interval language sql immutable as $$ select interval '3 seconds' $$;
 import test from 'node:test';
@@ -14,11 +15,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 const BACKEND = process.env.BACKEND || 'local';
+const PUBLIC = !!process.env.PUBLIC;
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 let base;
 let proc;
 
-async function rpc(fn, params = {}, url, headers = {}) {
+async function rpc(fn, params = {}, url, headers = PUBLIC ? address() : {}) {
   const u = url || (BACKEND === 'supabase' ? `${base}/rpc/hadir_${fn}` : `${base}/api/rpc/${fn}`);
   const r = await fetch(u, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(params) });
   const j = await r.json();
@@ -33,7 +35,7 @@ test.before(async () => {
   }
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'hadir-srv-'));
   const port = 17000 + Math.floor(Math.random() * 2000);
-  proc = spawn('python3', [path.join(ROOT, 'local', 'server.py'), '--port', String(port), '--data', data, '--no-browser', '--wait-minutes', '0.05'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  proc = spawn('python3', [path.join(ROOT, 'local', 'server.py'), '--port', String(port), '--data', data, '--no-browser', '--wait-minutes', '0.05', ...(PUBLIC ? ['--public'] : [])], { stdio: ['ignore', 'pipe', 'inherit'] });
   base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) {
     try { await fetch(`${base}/api/info`); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
@@ -137,8 +139,9 @@ test('student scans: submit, inbox, resolve, result, limits', async () => {
   assert.equal(it.body.ip, undefined);
   assert.equal(it.body.host, undefined);
   assert.equal(it.body.auth, undefined, 'nor the account');
-  assert.equal(it.ch, BACKEND === 'supabase' ? 'web' : 'lan');
-  if (BACKEND === 'local') assert.equal(it.ip, '127.0.0.1');
+  assert.equal(it.ch, BACKEND === 'supabase' || PUBLIC ? 'web' : 'lan');
+  if (PUBLIC) assert.equal(it.ip, null, 'a campus can show every phone with one address');
+  else if (BACKEND === 'local') assert.equal(it.ip, '127.0.0.1');
   assert.ok(Math.abs(it.receivedAt - Date.now()) < 60_000);
   const res = await rpc('resolve', { p_token: reg.token, p_results: [{ id: it.id, result: { ok: true, message: 'تم تسجيل حضورك بنجاح' } }] });
   assert.equal(res.n, 1);
@@ -517,9 +520,9 @@ test('guessing codes is limited', async () => {
   let tries = 0;
   do { last = await one.login(`${n}9${tries}`, '482913'); tries++; } while (last.error === 'NO_EXAM' && tries < 250);
   assert.equal(last.error, 'RATE');
-  assert.ok(tries > (BACKEND === 'local' ? 150 : 200), `limited after ${tries} tries`);
+  assert.ok(tries > (BACKEND === 'local' && !PUBLIC ? 150 : 200), `limited after ${tries} tries`);
   assert.equal((await one.login(`${n}3`, '661300')).error, 'RATE');
-  if (BACKEND === 'supabase') assert.equal((await phoneOf(`phoneM-${n}`).login(`${n}3`, '661300')).ok, true, 'other addresses are not affected');
+  if (BACKEND === 'supabase' || PUBLIC) assert.equal((await phoneOf(`phoneM-${n}`).login(`${n}3`, '661300')).ok, true, 'other addresses are not affected');
 });
 
 test('website only: pages from before the personal codes keep working until they are updated', { skip: BACKEND !== 'supabase' }, async () => {
@@ -550,7 +553,45 @@ test('linking: same account id and code on both servers, delete account', async 
   assert.equal((await rpc('me', { p_token: reg.token })).error, 'AUTH');
 });
 
-test('local server only: adopt a website account, teacher functions stay on this PC', { skip: BACKEND !== 'local' }, async () => {
+test('server.py only: the files of the site are sent compressed, and only when they changed', { skip: BACKEND !== 'local' }, async () => {
+  const get = (p, headers = {}) => fetch(base + p, { headers });
+  const a = await get('/s/student.js');
+  assert.equal(a.headers.get('content-encoding'), 'gzip');
+  assert.equal(await a.text(), fs.readFileSync(path.join(ROOT, 'site/s/student.js'), 'utf8'));
+  const plain = await get('/s/student.js', { 'accept-encoding': 'identity' });
+  assert.equal(plain.headers.get('content-encoding'), null);
+  assert.equal(Number(plain.headers.get('content-length')), fs.statSync(path.join(ROOT, 'site/s/student.js')).size);
+  const same = await get('/s/student.js', { 'if-none-match': a.headers.get('etag') });
+  assert.equal(same.status, 304);
+  assert.equal((await get('/s/student.js', { 'if-none-match': '"old"' })).status, 200);
+  assert.equal(Buffer.compare(Buffer.from(await (await get('/assets/icon-192.png')).arrayBuffer()), fs.readFileSync(path.join(ROOT, 'site/assets/icon-192.png'))), 0);
+});
+
+test('the server of a university: open to teachers everywhere, limits per address, nothing about its network', { skip: !PUBLIC }, async () => {
+  const user = uniq();
+  const at = address();
+  const one = { p_password: 'secret12', p_display_name: 'أستاذ', p_subject: 'مادة' };
+  const reg = await rpc('register', { ...one, p_username: user }, undefined, at);
+  assert.ok(reg.token, JSON.stringify(reg));
+  let last;
+  for (let i = 0; i < 20; i++) last = await rpc('register', { ...one, p_username: `${user}-${i}` }, undefined, at);
+  assert.equal(last.error, 'RATE', '20 accounts an hour from one address');
+  // the web server in front adds the address it saw at the end: what the visitor wrote before it does not count
+  assert.equal((await rpc('register', { ...one, p_username: `${user}-x` }, undefined, { 'x-forwarded-for': `1.2.3.4, ${at['x-forwarded-for']}` })).error, 'RATE');
+  assert.ok((await rpc('register', { ...one, p_username: `${user}-y` })).token, 'other addresses are not affected');
+  for (let i = 0; i < 61; i++) last = await rpc('login', { p_username: `nobody-${i}-${user}`, p_password: 'x' }, undefined, at);
+  assert.equal(last.error, 'RATE');
+  assert.equal((await rpc('login', { p_username: user, p_password: 'secret12' }, undefined, at)).error, 'RATE');
+  assert.ok((await rpc('login', { p_username: user, p_password: 'secret12' })).token);
+  assert.equal((await rpc('adopt', { p_account: { id: 'b3b3b3b3-1111-4222-8333-444455556666', username: `${user}-z`, displayName: 'من الموقع', subject: 'رسم', code: 'Qw3rTy7u' }, p_password: 'cloudpass1' })).error, 'LOCAL_ONLY');
+  assert.deepEqual(Object.keys(await (await fetch(`${base}/api/info`)).json()).sort(), ['app', 'now', 'version']);
+  assert.equal(await (await fetch(`${base}/config.js`)).text(), 'self.HADIR_CONFIG = { server: true };\n', 'the pages never talk to Supabase');
+  assert.equal((await fetch(`${base}/`)).headers.get('x-frame-options'), 'DENY');
+  const lan = Object.values(networkInterfaces()).flat().find((n) => n && n.family === 'IPv4' && !n.internal);
+  if (lan) await assert.rejects(fetch(`http://${lan.address}:${new URL(base).port}/`), 'only the web server on this machine reaches it');
+});
+
+test('local server only: adopt a website account, teacher functions stay on this PC', { skip: BACKEND !== 'local' || PUBLIC }, async () => {
   const id = crypto.randomUUID();
   const user = uniq();
   const ad = await rpc('adopt', { p_account: { id, username: user, displayName: 'من الموقع', subject: 'رسم', code: 'Qw3rTy7u' }, p_password: 'cloudpass1' });

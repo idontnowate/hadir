@@ -2,9 +2,9 @@
 importScripts('version.js');
 const CACHE = `hadir-teacher-${self.HADIR_BUILD}`;
 const ASSETS = [
-  './', 'index.html', 'projector.html', 'manifest.webmanifest', 'config.js',
-  'css/app.css',
-  'js/app.js', 'js/api.js', 'js/demo.js', 'js/demo-data.js', 'js/dept.js', 'js/icons.js', 'js/pwa.js', 'js/projector.js', 'js/qr.js', 'js/remote.js', 'js/sync.js', 'js/idb.js', 'js/xlsx.js',
+  './', 'index.html', 'projector.html', 'about.html', 'manifest.webmanifest', 'config.js',
+  'css/app.css', 'css/about.css',
+  'js/app.js', 'js/api.js', 'js/about.js', 'js/demo.js', 'js/demo-data.js', 'js/dept.js', 'js/icons.js', 'js/pwa.js', 'js/projector.js', 'js/qr.js', 'js/remote.js', 'js/sync.js', 'js/idb.js', 'js/xlsx.js',
   'js/ui/store.js', 'js/ui/parts.js', 'js/ui/print.js',
   'js/views/auth.js', 'js/views/shell.js', 'js/views/home.js', 'js/views/section.js', 'js/views/students.js', 'js/views/codes.js', 'js/views/live.js',
   'js/views/reports.js', 'js/views/dept.js', 'js/views/forms.js', 'js/views/settings.js', 'js/views/help.js',
@@ -73,7 +73,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (req.mode === 'navigate') {
-    const page = rel === '' || rel === 'index.html' ? 'index.html' : rel === 'projector.html' ? 'projector.html' : null;
+    const page = rel === '' || rel === 'index.html' ? 'index.html' : rel === 'projector.html' || rel === 'about.html' ? rel : null;
     if (page) e.respondWith(fromCache(new URL(page, self.registration.scope).href).then((hit) => hit || fetch(req)));
     return;
   }

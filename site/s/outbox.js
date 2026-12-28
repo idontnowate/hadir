@@ -157,7 +157,7 @@
   /** Where to send scans, from the site's config.js (saved so the service worker can use it too). */
   function configFrom(c, pageUrl) {
     c = c || {};
-    if (c.local) return { local: true, api: new URL('../api/rpc/', pageUrl).href };
+    if (c.local || c.server) return { local: !!c.local, api: new URL('../api/rpc/', pageUrl).href };
     if (c.supabaseUrl && c.supabaseKey) return { local: false, url: String(c.supabaseUrl).trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, ''), key: String(c.supabaseKey) };
     return null;
   }
@@ -166,7 +166,7 @@
     if (!cfg) return Promise.reject(err('SERVER'));
     var url;
     var headers = { 'Content-Type': 'application/json' };
-    if (cfg.local) {
+    if (cfg.api) {
       url = cfg.api + fn;
     } else {
       url = cfg.url + '/rest/v1/rpc/hadir_' + fn;

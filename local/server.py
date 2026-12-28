@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-حاضر — الخادم المحلي لقاعات بدون إنترنت.
+حاضر — الخادم المحلي لقاعات بدون إنترنت، وخادم الجامعة.
 
 يشغّل الموقع على حاسوب الأستاذ ويستقبل مسح الطلاب عبر شبكة القاعة (واي فاي أو نقطة اتصال)
 دون الحاجة إلى إنترنت. لا يحتاج أي مكتبات إضافية: Python 3.8 أو أحدث فقط.
+ومع الخيار --public يعمل خادماً دائماً لقسم أو كلية، خلف خادم ويب يوفّر HTTPS (انظر HOSTING.md).
 
 التشغيل:  py server.py            (أو انقر مرتين على «Start-Hadir.bat»)
 خيارات:   --port 7676  --site <مجلد الموقع>  --data <مجلد البيانات>  --no-browser
           --allow-remote-teacher   (السماح بفتح صفحة الأستاذ من جهاز آخر في الشبكة)
+          --public                 (خادم الجامعة: للأساتذة والطلاب من أي مكان، بدلاً من Supabase)
           --wait-minutes 15        (مدة منع الدخول بعد أن يسجّل الطالب خروجه)
 
 البيانات تُحفظ في ملف data/hadir.db بجانب هذا الملف.
 """
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -101,7 +104,7 @@ def exam_key(v):
 
 
 class Limiter:
-    """Counts attempts per bucket in a time window (memory only; the server is restarted for each lecture day)."""
+    """Counts attempts per bucket in a time window (in memory: a restart forgets them)."""
 
     def __init__(self):
         self.b = {}
@@ -118,7 +121,7 @@ class Limiter:
         hits += 1
         self.b[bucket] = (start, hits)
         if len(self.b) > 20000:
-            self.b = {k: v for k, v in self.b.items() if v[0] > t - 3600000}
+            self.b = {k: v for k, v in self.b.items() if v[0] > t - 86400000}
         return hits <= limit
 
 
@@ -203,7 +206,11 @@ class Store:
           updated_at integer, primary key (dept_id, key));
         create table if not exists meta (k text primary key, v text);
         ''')
-        t = now_ms()
+        self.tidy()
+
+    def tidy(self):
+        """Scans are not kept: three days after the answer, 45 days without one. The attendance is in the documents."""
+        t = self.tidied = now_ms()
         self.db.execute('delete from scans where received_at < ? or (result is not null and result_at < ?)', (t - 45 * 86400000, t - 3 * 86400000))
 
     def one(self, sql, args=()):
@@ -228,8 +235,9 @@ def account_json(a):
 
 # ---------------------------------------------------------------- API (same functions and parameters as supabase/hadir.sql)
 class Api:
-    def __init__(self, store, wait_ms=15 * 60000):
+    def __init__(self, store, wait_ms=15 * 60000, public=False):
         self.s = store
+        self.public = public  # the server of a university, open to everyone: limits against guessing, as in hadir.sql
         self.wait_ms = wait_ms  # after signing out (hadir__wait in hadir.sql)
         self.limits = Limiter()
         self._roster = (None, {})
@@ -287,6 +295,11 @@ class Api:
         if a['locked_until'] and a['locked_until'] > now_ms():
             raise ApiError('LOCKED', retryAfter=int((a['locked_until'] - now_ms()) / 1000) + 1)
 
+    def limit(self, *buckets):
+        for bucket, limit, window_ms in buckets if self.public else ():
+            if not self.limits.hit(bucket, limit, window_ms):
+                raise ApiError('RATE')
+
     # -- public
     def fn_time(self, p, ctx):
         return {'now': now_ms(), 'app': 'hadir', 'schema': 4}
@@ -297,6 +310,7 @@ class Api:
             raise ApiError('BAD_USERNAME')
         self.check_password(p.get('p_password'))
         name, subject = self.check_profile(p.get('p_display_name'), p.get('p_subject'))
+        self.limit(('reg:' + ctx['ip'], 20, 3600000), ('reg:all', 500, 3600000))
         if self.s.one('select 1 from accounts where username = ?', (user,)):
             raise ApiError('USERNAME_TAKEN')
         acc_id = p.get('p_id') or str(uuid.uuid4())
@@ -313,6 +327,8 @@ class Api:
 
     def fn_adopt(self, p, ctx):
         """Make a local copy of an account that exists on the website (same id, so data syncs)."""
+        if self.public:
+            raise ApiError('LOCAL_ONLY')
         src = p.get('p_account') or {}
         acc_id = src.get('id')
         user = str(src.get('username') or '').strip().lower()
@@ -336,6 +352,7 @@ class Api:
         return {'token': self.new_token(acc_id), 'account': account_json(a), 'now': now_ms()}
 
     def fn_login(self, p, ctx):
+        self.limit(('login:' + ctx['ip'], 60, 600000))
         user = str(p.get('p_username') or '').strip().lower()
         a = self.s.one('select * from accounts where username = ?', (user,))
         if not a:
@@ -350,6 +367,7 @@ class Api:
 
     def fn_recover(self, p, ctx):
         self.check_password(p.get('p_new_password'))
+        self.limit(('login:' + ctx['ip'], 60, 600000))
         user = str(p.get('p_username') or '').strip().lower()
         a = self.s.one('select * from accounts where username = ?', (user,))
         if not a or not a['rec']:
@@ -486,7 +504,7 @@ class Api:
         text = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
         receipt = secrets.token_hex(8)
         cur = self.s.run('insert into scans (account_id, sid, kind, body, device, ip, receipt, received_at) values (?,?,?,?,?,?,?,?)',
-                         (a['id'], sid, kind, text, device, ctx.get('ip'), receipt, t))
+                         (a['id'], sid, kind, text, device, None if self.public else ctx.get('ip'), receipt, t))
         return {'id': cur.lastrowid, 'receipt': receipt, 'now': now_ms()}
 
     def fn_result(self, p, ctx):
@@ -503,12 +521,14 @@ class Api:
 
     def fn_inbox(self, p, ctx):
         acc = self.auth(p.get('p_token'))
+        if self.s.tidied < now_ms() - 21600000:
+            self.s.tidy()
         limit = max(1, min(500, int(p.get('p_limit') or 200)))
         skip = p.get('p_skip') or []
         skip = {int(x) for x in skip[:2000] if isinstance(x, int) and not isinstance(x, bool)} if isinstance(skip, list) else set()
         rows = self.s.all('select id, sid, kind, body, ip, received_at from scans where account_id = ? and result is null order by id limit ?', (acc, limit + len(skip)))
         rows = [r for r in rows if r['id'] not in skip][:limit]
-        items = [{'id': r['id'], 'sid': r['sid'], 'kind': r['kind'], 'body': json.loads(r['body']), 'ch': 'lan', 'ip': r['ip'], 'receivedAt': r['received_at']} for r in rows]
+        items = [{'id': r['id'], 'sid': r['sid'], 'kind': r['kind'], 'body': json.loads(r['body']), 'ch': 'web' if self.public else 'lan', 'ip': r['ip'], 'receivedAt': r['received_at']} for r in rows]
         return {'items': items, 'now': now_ms()}
 
     def fn_resolve(self, p, ctx):
@@ -748,6 +768,7 @@ class Api:
         acc = self.auth(p.get('p_token'))
         if not self.limits.hit('join:' + acc, 10, 600000):
             raise ApiError('RATE')
+        self.limit(('join:' + ctx['ip'], 60, 600000))
         if self.member(acc):
             raise ApiError('IN_DEPT')
         d = self.s.one('select id from depts where code = ?', (norm_key(p.get('p_code')),))
@@ -866,11 +887,22 @@ class Api:
 TYPES = {'.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
          '.html': 'text/html; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8',
          '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8'}
+ZIPPED = {'.js', '.mjs', '.css', '.html', '.json', '.webmanifest', '.svg'}
+PRIVATE_RE = re.compile(r'^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:)')
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 512  # a whole hall scans within a few seconds, and Windows refuses what does not fit here
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'Hadir/' + VERSION
     protocol_version = 'HTTP/1.1'
+    timeout = 40  # seconds: a phone that went away does not hold its thread
+    wbufsize = -1  # an answer leaves in one piece: in two, the phone waits 40 ms for the second
+    disable_nagle_algorithm = True
+    packed = {}  # files of the site as they are sent: path -> (etag, bytes, compressed)
 
     def log_message(self, fmt, *args):
         if self.server.verbose:
@@ -878,11 +910,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def client_ip(self):
         ip = self.client_address[0]
-        return ip[7:] if ip.startswith('::ffff:') else ip
+        ip = ip[7:] if ip.startswith('::ffff:') else ip
+        if self.server.api.public and PRIVATE_RE.match(ip):
+            # the web server in front of this one writes the address it saw at the end of the list
+            ip = (self.headers.get('X-Forwarded-For') or ip).split(',')[-1].strip()[:64] or ip
+        return ip
 
     def own_address(self):
         """The address of this PC the phone connected to. It is part of the page's address, so the browser keeps a separate
         storage (and phone id) for each one: it changes when the PC joins another network."""
+        if self.server.api.public:
+            return 'public'
         ip = self.connection.getsockname()[0]
         return '%s:%d' % (ip[7:] if ip.startswith('::ffff:') else ip, self.server.server_port)
 
@@ -896,6 +934,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -911,6 +950,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
         if path == '/api/info':
+            if self.server.api.public:
+                return self.send_json({'app': 'hadir', 'version': VERSION, 'now': now_ms()})
             return self.send_json({'app': 'hadir', 'version': VERSION, 'port': self.server.server_port, 'ips': lan_addresses(), 'now': now_ms(), 'local': self.is_local()})
         if path == '/config.js':
             return self.serve_config()
@@ -931,7 +972,7 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             return self.send_json({'error': 'NOT_FOUND'}, 404)
         name = m.group(1)
-        if name not in PUBLIC_FUNCS and not (self.is_local() or self.server.allow_remote_teacher):
+        if name not in PUBLIC_FUNCS and not (self.server.allow_remote_teacher or self.is_local()):
             return self.send_json({'error': 'LOCAL_ONLY'}, 403)
         try:
             params = json.loads(raw.decode('utf-8') or '{}')
@@ -952,8 +993,11 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.isfile(f):
             with open(f, 'r', encoding='utf-8') as fh:
                 base = fh.read()
-        extra = '\nself.HADIR_CONFIG = Object.assign(self.HADIR_CONFIG || {}, { local: %s });\n' % json.dumps(
-            {'port': self.server.server_port, 'version': VERSION})
+        if self.server.api.public:
+            base, extra = '', 'self.HADIR_CONFIG = { server: true };\n'
+        else:
+            extra = '\nself.HADIR_CONFIG = Object.assign(self.HADIR_CONFIG || {}, { local: %s });\n' % json.dumps(
+                {'port': self.server.server_port, 'version': VERSION})
         self.send(200, base + extra, TYPES['.js'], {'Cache-Control': 'no-cache'})
 
     def serve_file(self, path):
@@ -971,9 +1015,23 @@ class Handler(BaseHTTPRequestHandler):
         ext = os.path.splitext(full)[1].lower()
         ctype = TYPES.get(ext) or mimetypes.guess_type(full)[0] or 'application/octet-stream'
         cache = 'public, max-age=86400' if ext in ('.woff2', '.png', '.ico') else 'no-cache'
-        with open(full, 'rb') as fh:
-            data = fh.read()
-        self.send(200, data, ctype, {'Cache-Control': cache})
+        st = os.stat(full)
+        etag = '"%x-%x"' % (st.st_mtime_ns, st.st_size)
+        extra = {'Cache-Control': cache, 'ETag': etag}
+        if self.headers.get('If-None-Match') == etag:
+            return self.send(304, b'', ctype, extra)
+        hit = self.packed.get(full)
+        if not hit or hit[0] != etag:
+            with open(full, 'rb') as fh:
+                data = fh.read()
+            hit = self.packed[full] = (etag, data, gzip.compress(data, 6) if ext in ZIPPED and len(data) > 1000 else None)
+        data = hit[1]
+        if hit[2]:
+            extra['Vary'] = 'Accept-Encoding'
+            if 'gzip' in (self.headers.get('Accept-Encoding') or ''):
+                data = hit[2]
+                extra['Content-Encoding'] = 'gzip'
+        self.send(200, data, ctype, extra)
 
 
 def find_site(arg):
@@ -986,11 +1044,12 @@ def find_site(arg):
 def main():
     ap = argparse.ArgumentParser(description='حاضر - الخادم المحلي')
     ap.add_argument('--port', type=int, default=7676)
-    ap.add_argument('--host', default='0.0.0.0')
+    ap.add_argument('--host', default=None)
     ap.add_argument('--site', default=None)
     ap.add_argument('--data', default=os.path.join(HERE, 'data'))
     ap.add_argument('--no-browser', action='store_true')
     ap.add_argument('--allow-remote-teacher', action='store_true')
+    ap.add_argument('--public', action='store_true')
     ap.add_argument('--wait-minutes', type=float, default=15, help=argparse.SUPPRESS)  # for the tests: the pages tell students 15
     ap.add_argument('--verbose', action='store_true')
     args = ap.parse_args()
@@ -1000,16 +1059,26 @@ def main():
         print('لم يتم العثور على مجلد الموقع (site). ضع server.py بجانب مجلد site ثم أعد التشغيل.')
         return 2
     try:
-        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+        # the university's web server (HTTPS) is on the same machine: nobody reaches this port around it
+        httpd = Server((args.host or ('127.0.0.1' if args.public else '0.0.0.0'), args.port), Handler)
     except OSError:
         print('المنفذ %d مستخدم من برنامج آخر (ربما الخادم يعمل مسبقاً في نافذة أخرى).' % args.port)
         print('أغلق النافذة الأخرى أو شغّل:  py server.py --port 7777')
         return 3
-    httpd.daemon_threads = True
-    httpd.api = Api(Store(os.path.join(args.data, 'hadir.db')), int(max(args.wait_minutes, 0) * 60000))
+    httpd.api = Api(Store(os.path.join(args.data, 'hadir.db')), int(max(args.wait_minutes, 0) * 60000), args.public)
     httpd.site = site
     httpd.verbose = args.verbose
-    httpd.allow_remote_teacher = args.allow_remote_teacher
+    httpd.allow_remote_teacher = args.allow_remote_teacher or args.public
+
+    if args.public:
+        print('حاضر - خادم الجامعة يعمل على %s:%d (الإصدار %s)' % (httpd.server_address[0], args.port, VERSION))
+        print('يفتحه المستخدمون من عنوان خادم الويب الذي أمامه (HTTPS). البيانات محفوظة في: %s' % os.path.abspath(args.data))
+        sys.stdout.flush()
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
 
     ips = lan_addresses()
     print('=' * 60)
