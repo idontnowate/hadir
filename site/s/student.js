@@ -1038,7 +1038,7 @@
     return Promise.race([
       fetch('../version.js', { method: 'HEAD', cache: 'no-store' }).then(function (r) {
         var off = Date.parse(r.headers.get('date')) + 500 - Date.now();
-        return Math.abs(off) > 3000 ? off : 0;
+        return Math.abs(off) > 1500 ? off : 0;
       }).catch(function () { return 0; }),
       sleep(2500).then(function () { return 0; }),
     ]);
@@ -1055,7 +1055,7 @@
     var shown = parseInt(m[2], 36) + qr.step * each * 1000;
     return clockError().then(function (off) {
       var age = Math.max(0, (at + off - shown) / 1000);
-      var good = age <= 12 && at + off - shown > -6000;
+      var good = age <= each + 8 && at + off - shown > -6000; // as in a lecture: until 8 seconds after it left the screen
       busy = false;
       buzz(good ? 'ok' : 'bad');
       openSheet({

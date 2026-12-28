@@ -44,7 +44,7 @@ async function setClock() {
   try {
     const r = await fetch('version.js', { method: 'HEAD', cache: 'no-store' });
     const off = Date.parse(r.headers.get('date')) + 500 - Date.now();
-    shift = Math.abs(off) > 3000 ? off : 0; // the answer knows whole seconds only
+    shift = Math.abs(off) > 1500 ? off : 0; // the answer knows whole seconds only
   } catch { /* no connection: the computer's clock */ }
 }
 

@@ -227,7 +227,7 @@ export const SettingsView = {
           <field label="تغيير الرمز كل" hint="يُطبّق على أخذ الحضور القادم. كلما قلّت المدة صعُب إرسال صورة الرمز لطالب غائب.">
             <select class="input" v-model.number="set.rotateSeconds"><option :value="2">ثانيتين (موصى به)</option><option :value="3">3 ثوانٍ</option><option :value="5">5 ثوانٍ</option><option :value="10">10 ثوانٍ</option></select>
           </field>
-          <field label="مهلة قبول الرمز بعد ظهوره (ثانية)" hint="الوقت المسموح بين ظهور الرمز ووصول مسح الطالب. تكفي 8 ثوانٍ للمسح العادي، وتمنع الصور المرسلة."><input class="input" type="number" min="2" max="60" v-model.number="set.graceSeconds"></field>
+          <field label="مهلة قبول الرمز بعد اختفائه (ثانية)" hint="الوقت المسموح بين اختفاء الرمز عن الشاشة ووصول مسح الطالب. تكفي 8 ثوانٍ للمسح العادي، وتمنع الصور المرسلة."><input class="input" type="number" min="2" max="60" v-model.number="set.graceSeconds"></field>
           <field label="اعتبار الطالب متأخراً بعد (دقيقة)" hint="0 يعني أن التأخير لا يُسجَّل. مثال: 10 تعني أن من يسجّل بعد عشر دقائق من بدء أخذ الحضور يُكتب «متأخر»."><input class="input" type="number" min="0" max="240" v-model.number="set.lateAfterMinutes"></field>
         </div>
       </section>

@@ -26,7 +26,7 @@ export const OFFLINE_POLICIES = ['smart', 'accept', 'review', 'reject'];
 
 export const DEFAULT_SETTINGS = Object.freeze({
   rotateSeconds: 2, // QR changes every N seconds
-  graceSeconds: 8, // how old a scanned code may be when it reaches the server
+  graceSeconds: 8, // how long after it left the screen a code still counts, when it reaches the server
   lateAfterMinutes: 0, // 0 = off; scans after N minutes are "late"
   allowWeb: true, // kept for backups of the desktop version
   webIpCheck: true, // local network: one student per IP address per lecture

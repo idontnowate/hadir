@@ -4,8 +4,8 @@ import { DEMO_CODE, sessionId } from './demo-data.js';
 
 const $ = (id) => document.getElementById(id);
 const TURN = 2000; // the code changes
-const VALID = 8000; // the photo is worth nothing
-const SENT = 12000; // the photo reached the other phone and was opened
+const VALID = 10000; // the photo is worth nothing: 2 seconds on the screen and 8 after it (graceSeconds in core/model.js)
+const SENT = 15000; // the photo reached the other phone and was opened
 const HOLD = 7000; // how long the result stays before the next photo
 
 if ((self.HADIR_CONFIG || {}).server) for (const el of document.querySelectorAll('[data-when]')) el.hidden = el.dataset.when !== 'server';
@@ -20,7 +20,7 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
 let shift = 0;
 fetch('version.js', { method: 'HEAD', cache: 'no-store' }).then((r) => {
   const off = Date.parse(r.headers.get('date')) + 500 - Date.now();
-  if (Math.abs(off) > 3000) shift = off;
+  if (Math.abs(off) > 1500) shift = off;
   begin();
 }).catch(begin);
 
