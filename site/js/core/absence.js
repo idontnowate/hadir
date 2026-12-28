@@ -84,7 +84,8 @@
 
   /** The rules in one sentence. */
   function rulesText(r) {
-    return [r.notice && `تنبيه عند ${r.notice}%`, r.first && `إنذار أولي عند ${r.first}%`, `إنذار نهائي عند ${r.final}%`, `رسوب بالغياب فوق ${r.fail}% بلا عذر أو ${r.excused}% مع العذر`].filter(Boolean).join('، ');
+    const p = (v) => `\u200e${v}%`; // the mark keeps the sign after the number inside an Arabic sentence
+    return [r.notice && `تنبيه عند ${p(r.notice)}`, r.first && `إنذار أولي عند ${p(r.first)}`, `إنذار نهائي عند ${p(r.final)}`, `رسوب بالغياب فوق ${p(r.fail)} بلا عذر أو ${p(r.excused)} مع العذر`].filter(Boolean).join('، ');
   }
 
   const round1 = (v) => Math.round(v * 10) / 10;
@@ -94,6 +95,7 @@
    *  base    the lectures the share is taken of
    *  pct     share of absences without an excuse, allPct: with the excused ones
    *  left    absences without an excuse that are still possible before failing
+   *  byExcuse  failed only because of the excused ones: then allPct is the share that counts
    */
   function judge(count, rules) {
     const held = count.held || 0;
@@ -111,7 +113,7 @@
           : reached(absent, rules.notice) ? 'notice'
             : 'ok';
     const left = level === 'fail' ? 0 : Math.max(0, Math.min(most(rules.fail) - absent, most(rules.excused) - all));
-    return { base, pct: round1(share(absent)), allPct: round1(share(all)), left, level };
+    return { base, pct: round1(share(absent)), allPct: round1(share(all)), left, level, byExcuse: level === 'fail' && !over(absent, rules.fail) };
   }
 
   /** At which absence without an excuse each level begins, in a term of `rules.planned` lectures: {notice: 2, final: 3, fail: 4}. A level that is jumped over is left out. */

@@ -23,11 +23,13 @@ export const Shell = {
     section() { return S.route.name === 'section' ? S.sections.find((x) => x.id === S.route.params.id) : null; },
     view() { return ROUTES[S.route.name] || HomeView; },
     viewKey() { return `${S.route.name}:${['section', 'session'].includes(S.route.name) ? S.route.params.id : ''}`; },
-    title() { return this.section ? `شعبة ${this.section.name}` : S.route.name === 'section' ? 'الشعبة' : S.route.name === 'dept' && S.dept.info && S.dept.info.department ? S.dept.info.department : TITLES[S.route.name] || ''; },
-    crumb() { return this.section ? SHIFT_TITLE[this.section.shift] : S.route.name === 'session' ? 'الشعبة' : ''; },
+    title() { return this.section ? [this.section.stage, `شعبة ${this.section.name}`].filter(Boolean).join('، ') : S.here && S.here.title ? S.here.title : S.route.name === 'section' ? 'الشعبة' : S.route.name === 'dept' && S.dept.info && S.dept.info.department ? S.dept.info.department : TITLES[S.route.name] || ''; },
+    /** A section and a lecture carry their title in their own head: above it stands only the way back. */
+    inner() { return ['section', 'session'].includes(S.route.name); },
+    up() { return this.section ? { label: SHIFT_TITLE[this.section.shift] } : S.here && S.here.up; },
     serverState() { return syncSummary(S.server); },
   },
-  watch: { title: { immediate: true, handler(t) { document.title = `${t} - حاضر`; } } },
+  watch: { viewKey() { S.here = null; }, title: { immediate: true, handler(t) { document.title = `${t} - حاضر`; } } },
   mounted() { this.timer = setInterval(refreshServer, 15000); },
   beforeUnmount() { clearInterval(this.timer); document.title = 'حاضر - نظام تسجيل الحضور'; },
   methods: {
@@ -74,8 +76,8 @@ export const Shell = {
       <header class="topbar">
         <button class="btn icon menu-btn" aria-label="القائمة" @click="S.menu = true"><ic name="menu"/></button>
         <div class="grow">
-          <nav class="crumbs" v-if="crumb" aria-label="المسار"><button @click="go('home')">الرئيسية</button><ic name="chevronLeft"/><span>{{ crumb }}</span></nav>
-          <h1>{{ title }}</h1>
+          <nav class="crumbs" v-if="inner" aria-label="المسار"><button @click="go('home')">الرئيسية</button><template v-if="up"><ic name="chevronLeft"/><button v-if="up.id" @click="go('section', { id: up.id, tab: 'sessions' })">{{ up.label }}</button><span v-else>{{ up.label }}</span></template><ic name="chevronLeft"/><span aria-hidden="true">{{ title }}</span></nav>
+          <h1 :class="{ inner }">{{ title }}</h1>
         </div>
         <button v-if="S.live" class="btn primary live-btn" @click="S.liveOpen = true"><span class="live-dot"></span> <span>أخذ الحضور جارٍ: {{ S.live.section.label }}</span></button>
       </header>

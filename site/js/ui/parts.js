@@ -105,7 +105,17 @@ export const Field = {
 export const Tabs = {
   props: { tabs: Array, modelValue: String, label: String },
   emits: ['update:modelValue'],
+  mounted() { this.show(); },
+  updated() { this.show(); },
   methods: {
+    /** On a narrow screen the row of tabs is longer than the screen: keep the open one in sight. */
+    show() {
+      const box = this.$refs.list;
+      const on = box.querySelector('.active');
+      if (!on || box.scrollWidth <= box.clientWidth) return;
+      const [a, b] = [on.getBoundingClientRect(), box.getBoundingClientRect()];
+      box.scrollLeft += a.left + a.width / 2 - (b.left + b.width / 2);
+    },
     move(e) {
       const step = { ArrowLeft: 1, ArrowRight: -1 }[e.key];
       if (!step) return;
@@ -125,11 +135,15 @@ export const Tabs = {
     </div>`,
 };
 
-/** The absence level of a student: icon, name and, when asked, the share of absences. */
+/** The absence level of a student: icon, name and, with `stats`, the share of absences behind it. */
 export const LevelTag = {
-  props: { level: String, pct: Number },
-  computed: { l() { return LEVEL[this.level] || LEVEL.none; } },
-  template: '<span class="badge" :class="l.cls"><ic :name="l.icon"/>{{ l.label }}<b class="num" v-if="pct != null">{{ pct }}%</b></span>',
+  props: { level: String, stats: Object },
+  computed: {
+    l() { return LEVEL[this.level || this.stats.level] || LEVEL.none; },
+    pct() { return this.stats ? F.share(this.stats) : null; },
+    about() { return this.stats && this.stats.byExcuse ? 'مع الغياب بعذر' : null; },
+  },
+  template: '<span class="badge" :class="l.cls" :title="about"><ic :name="l.icon"/>{{ l.label }}<b class="num" v-if="pct != null">{{ F.pct(pct) }}</b></span>',
 };
 
 /** A share as a thin bar with its number. */
@@ -138,7 +152,7 @@ export const Meter = {
   template: `
     <div class="meter" role="img" :aria-label="value == null ? label + ': لا توجد محاضرات بعد' : label + ' ' + value + '%'">
       <span class="meter-track"><i :style="{ width: (value || 0) + '%' }" :class="{ low: value != null && value < 75 }"></i></span>
-      <b class="num">{{ value == null ? '—' : value + '%' }}</b>
+      <b class="num">{{ F.pct(value) }}</b>
     </div>`,
 };
 
@@ -245,17 +259,17 @@ export const WeekChart = {
         </svg>
         <div class="chart-tip" v-if="tip" :style="{ left: Math.max(74, Math.min(w - 74, tip.x)) + 'px' }" aria-live="polite">
           <b>{{ tip.title }}</b>
-          <span v-for="r in tip.rows" :key="r.id"><i :class="'ln-' + r.id"></i>{{ r.label }} <b class="num">{{ r.v == null ? '—' : r.v + '%' }}</b></span>
+          <span v-for="r in tip.rows" :key="r.id"><i :class="'ln-' + r.id"></i>{{ r.label }} <b class="num">{{ F.pct(r.v) }}</b></span>
           <small>{{ tip.sessions }}</small>
         </div>
       </div>
       <table class="sr-only"><caption>{{ summary }}</caption><thead><tr><th>الأسبوع</th><th v-for="s in series" :key="s.id">{{ s.label }}</th><th>المحاضرات</th></tr></thead>
-        <tbody><tr v-for="w in weeks" :key="w.start"><td>{{ F.dayMonth(w.start) }}</td><td v-for="s in series" :key="s.id">{{ s.of(w) == null ? '—' : s.of(w) + '%' }}</td><td>{{ w.sessions }}</td></tr></tbody></table>
+        <tbody><tr v-for="w in weeks" :key="w.start"><td>{{ F.dayMonth(w.start) }}</td><td v-for="s in series" :key="s.id">{{ F.pct(s.of(w)) }}</td><td>{{ w.sessions }}</td></tr></tbody></table>
     </figure>`,
 };
 
 /** A page or a list with nothing in it yet: what it is for, and what to do. */
 export const Empty = {
   props: { icon: String, title: String },
-  template: '<div class="empty"><ic :name="icon"/><h3>{{ title }}</h3><p><slot/></p><div class="empty-do" v-if="$slots.do"><slot name="do"/></div></div>',
+  template: '<div class="empty"><ic :name="icon"/><p class="empty-t">{{ title }}</p><p v-if="$slots.default"><slot/></p><div class="empty-do" v-if="$slots.do"><slot name="do"/></div></div>',
 };

@@ -265,8 +265,13 @@ function safeSheetName(name, used) {
   return n;
 }
 
+// digits written here: the browser's Arabic dates carry hidden marks that turn the day and the month around
+function dayMonth(t) {
+  const d = new Date(t);
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
 function fmtDate(t, opts) {
-  return new Date(t).toLocaleDateString('ar-IQ-u-nu-latn', opts || { year: 'numeric', month: '2-digit', day: '2-digit' });
+  return opts ? new Date(t).toLocaleDateString('ar-IQ-u-nu-latn', opts) : `${dayMonth(t)}/${new Date(t).getFullYear()}`;
 }
 function fmtTime(t) {
   return new Date(t).toLocaleTimeString('ar-IQ-u-nu-latn', { hour: '2-digit', minute: '2-digit' });
@@ -320,7 +325,7 @@ function addSectionSheet(wb, used, { td, account, section, identity }) {
   const ws = wb.addWorksheet(safeSheetName(`${section.shift === 'morning' ? 'صباحي' : 'مسائي'} - ${section.name}`, used), {
     pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
   });
-  const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', ...sessions.map((s) => `${fmtDate(s.startedAt, { month: '2-digit', day: '2-digit' })}\n${fmtTime(s.startedAt)}`), 'حضور', 'تأخير', 'مجاز', 'غياب', 'نسبة الحضور', 'نسبة الغياب', 'مع المجاز', 'الحالة'];
+  const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', ...sessions.map((s) => `${dayMonth(s.startedAt)}\n${fmtTime(s.startedAt)}`), 'حضور', 'تأخير', 'مجاز', 'غياب', 'نسبة الحضور', 'نسبة الغياب', 'مع المجاز', 'الحالة'];
   const top = titleRows(
     ws,
     `سجل حضور مادة ${account.subject} - ${sectionLabel(section)}`,

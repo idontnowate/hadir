@@ -730,6 +730,7 @@ export class TeacherData {
       c.attendancePct = c.total ? Math.round(((c.present + c.late) / c.total) * 100) : null;
       c.absencePct = j.pct;
       c.allAbsencePct = j.allPct;
+      c.byExcuse = !!j.byExcuse;
       c.base = j.base;
       c.left = j.left;
       c.level = j.level;

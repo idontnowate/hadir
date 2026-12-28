@@ -30,11 +30,14 @@ export const ReportsView = {
     doc() { const all = this.groups.flatMap((g) => g.list); return all.find((x) => x.id === this.kind) || all[0]; },
     sectionId() { return this.doc.all && !this.id ? '' : (S.sections.find((s) => s.id === this.id) || S.sections[0] || {}).id; },
     leveled() { return /absences|letters/.test(this.doc.id); },
-    body() { return DOCS[{ 'dept-absences': 'absences', 'dept-letters': 'letters', 'dept-register': 'register' }[this.doc.id] || this.doc.id]; },
-    /** The paper is as wide as the room for it, but never so small that it cannot be read. */
-    zoom() { return Math.max(0.42, Math.min(1.15, this.width / (this.doc.wide ? 1122.5 : 793.7))); },
+    /** The document on the paper; it stays until the data of the next one is here. */
+    shown() { return (this.data && this.groups.flatMap((g) => g.list).find((x) => x.id === this.data.kind)) || this.doc; },
+    body() { return DOCS[this.shown.id.replace(/^dept-/, '')]; },
+    ready() { return !!this.data && this.shown === this.doc && !this.empty; },
+    /** The paper is as wide as the room for it. */
+    zoom() { return Math.max(0.3, Math.min(1.15, this.width / (this.shown.wide ? 1122.5 : 793.7))); },
     noHead() { return !S.identity.university && !S.identity.college; },
-    empty() { return !!this.data && (this.leveled ? !this.data.rows.length : this.data.students ? !this.data.students.length : false); },
+    empty() { return !!this.data && (/absences|letters/.test(this.shown.id) ? !this.data.rows.length : this.data.students ? !this.data.students.length : false); },
     teachers() { return this.view ? this.view.sections.filter((s) => s.count) : []; },
   },
   created() { this.reload = debounce(this.load, 600); },
@@ -55,9 +58,10 @@ export const ReportsView = {
       if (!this.doc) return;
       const mine = this.ask = {};
       this.busy = true;
+      const kind = this.doc.id;
       try {
         const data = this.doc.id.startsWith('dept') ? await this.ofDept() : await this.ofMine();
-        if (this.ask === mine) this.data = data;
+        if (this.ask === mine) this.data = { ...data, kind };
       } catch (e) {
         if (this.ask === mine) this.data = null;
       } finally { if (this.ask === mine) this.busy = false; }
@@ -127,12 +131,12 @@ export const ReportsView = {
         <select class="input slim" style="width:auto" v-if="leveled" v-model="least" aria-label="الحالة"><option v-for="l in LEAST" :key="l[0]" :value="l[0]">{{ l[1] }}</option></select>
         <span class="grow"></span>
         <button class="btn" @click="excel" :disabled="!data"><ic name="sheet"/> Excel</button>
-        <button class="btn primary" @click="printNow" :disabled="!data || empty"><ic name="printer"/> طباعة أو حفظ PDF</button>
+        <button class="btn primary" @click="printNow" :disabled="!ready"><ic name="printer"/> طباعة أو حفظ PDF</button>
       </div>
       <div class="banner info" v-if="noHead"><ic name="dept"/><span class="grow">اكتب اسم الجامعة والكلية والقسم مرة واحدة ليظهر في رأس كل وثيقة.</span><button class="btn sm" @click="go(S.dept.role === 'head' ? 'dept' : 'settings', { tab: 'identity' })">كتابة الهوية</button></div>
       <div class="paper" ref="paper" tabindex="0" role="region" aria-label="الورقة">
         <div class="card empty" v-if="busy && !data"><div class="loader"></div></div>
-        <div class="card" v-else-if="empty"><empty v-if="leveled" icon="checkCircle" title="لا أحد في هذه القائمة">لم يبلغ أي طالب هذه الحالة حتى الآن.</empty><empty v-else icon="users" title="لا يوجد طلاب في هذه الشعبة">أضف الأسماء أولاً ليظهر السجل.</empty></div>
+        <div class="card" v-else-if="empty"><empty v-if="/absences|letters/.test(shown.id)" icon="checkCircle" title="لا أحد في هذه القائمة">لم يبلغ أي طالب هذه الحالة حتى الآن.</empty><empty v-else icon="users" title="لا يوجد طلاب في هذه الشعبة">أضف الأسماء أولاً ليظهر السجل.</empty></div>
         <div v-else-if="data" :style="{ zoom }"><component :is="body" :d="data"/></div>
       </div>
     </section>

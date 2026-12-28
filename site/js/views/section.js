@@ -11,7 +11,16 @@ export const Matrix = {
   mounted() { this.load(); },
   watch: { 'S.recordTick'() { this.reload(); } },
   methods: {
-    async load() { this.d = await call('report:section', { sectionId: this.sectionId }, { silent: true }).catch(() => null); },
+    async load() {
+      const first = !this.d;
+      this.d = await call('report:section', { sectionId: this.sectionId }, { silent: true }).catch(() => null);
+      await this.$nextTick();
+      const wrap = this.$refs.wrap;
+      if (!first || !wrap) return;
+      // the last lectures are what one comes for, with the totals beside them where there is room
+      const totals = [...wrap.querySelectorAll('thead .sum')].reduce((n, x) => n + x.offsetWidth, 0);
+      wrap.scrollLeft = -(wrap.scrollWidth - wrap.clientWidth - (wrap.clientWidth < 600 ? totals : 0));
+    },
     async cycle(st, ses) {
       const cur = st.marks[ses.id];
       if (cur == null) return;
@@ -27,7 +36,7 @@ export const Matrix = {
     <empty v-else-if="!d.sessions.length" icon="grid" title="لا توجد محاضرات منتهية بعد">بعد أول محاضرة يظهر هنا سجل كل طالب في كل محاضرة.</empty>
     <template v-else>
       <div class="legend"><span>اضغط على الخانة لتغيير الحالة:</span><span><b>✓</b> حاضر</span><span><b>ت</b> متأخر</span><span><b>م</b> مجاز</span><span><b>✗</b> غائب</span><span v-if="d.students.some((s) => s.stats.pending)"><b>؟</b> بانتظار موافقتك</span></div>
-      <div class="table-wrap" style="max-height:calc(100vh - 300px);border-top:1px solid var(--border)" tabindex="0" role="region" aria-label="جدول الحضور">
+      <div class="table-wrap" ref="wrap" style="max-height:calc(100vh - 300px);border-top:1px solid var(--border)" tabindex="0" role="region" aria-label="جدول الحضور">
         <table class="matrix">
           <thead><tr>
             <th class="stick" scope="col">الطالب</th>
@@ -43,7 +52,7 @@ export const Matrix = {
               </td>
               <td class="sum num">{{ st.stats.present + st.stats.late }}</td>
               <td class="sum num">{{ st.stats.missed }}</td>
-              <td class="sum"><level-tag :level="st.stats.level" :pct="st.stats.absencePct"/></td>
+              <td class="sum"><level-tag :stats="st.stats"/></td>
             </tr>
           </tbody>
         </table>
@@ -79,6 +88,7 @@ export const SectionView = {
     },
     noExam() { return this.d ? this.d.students.filter((s) => !examKey(s.studentNo)).length : 0; },
     live() { return S.live && S.live.section.id === this.id; },
+    risk() { const s = this.d.section.summary; return s.warn + s.fail; },
   },
   created() { this.reload = debounce(this.load, 700); },
   mounted() { this.load(); },
@@ -102,12 +112,12 @@ export const SectionView = {
     <section class="card sec-hero" :class="d.section.shift">
       <div class="sec-letter" aria-hidden="true">{{ d.section.name }}</div>
       <div class="grow">
-        <h2>{{ [d.section.stage, 'شعبة ' + d.section.name].filter(Boolean).join('، ') }} <span class="badge" :class="'b-' + d.section.shift"><ic :name="d.section.shift === 'morning' ? 'sun' : 'moon'"/> {{ SHIFT[d.section.shift] }}</span></h2>
+        <h2><span class="t">{{ [d.section.stage, 'شعبة ' + d.section.name].filter(Boolean).join('، ') }}</span> <span class="badge" :class="'b-' + d.section.shift"><ic :name="d.section.shift === 'morning' ? 'sun' : 'moon'"/> {{ SHIFT[d.section.shift] }}</span> <button class="btn ghost sm icon" title="تعديل الشعبة" aria-label="تعديل الشعبة" @click="modal = 'section'"><ic name="pencil"/></button></h2>
         <div class="facts">
           <span><b class="num">{{ d.students.length }}</b> طالب</span>
           <span v-if="d.section.rules.planned"><b class="num">{{ d.section.summary.sessions }}</b> من {{ Math.max(d.section.rules.planned, d.section.summary.sessions) }} محاضرة مقررة</span><span v-else>{{ F.lectures(d.section.summary.sessions) }}</span>
           <span v-if="d.section.summary.sessions">نسبة الحضور <b class="num">{{ F.pct(d.section.summary.avgAttendance) }}</b></span>
-          <button class="link small" @click="modal = 'section'">تعديل الشعبة</button>
+          <button class="link small" v-if="risk" @click="t = 'students'; sort = 'absence'">{{ risk }} بلغوا التنبيه أو أكثر</button>
         </div>
       </div>
       <div class="actions">
@@ -142,25 +152,25 @@ export const SectionView = {
         <empty v-if="!d.students.length" icon="users" title="لا يوجد طلاب في هذه الشعبة">أضف قائمة العمادة (الاسم والرقم الامتحاني) باللصق أو من ملف Excel.<template #do><button class="btn primary" @click="modal = 'add'"><ic name="plus"/> إضافة طلاب</button></template></empty>
         <div class="table-wrap" v-else>
           <table class="table">
-            <thead><tr><th class="n" scope="col">ت</th>
+            <thead><tr><th class="n hide-s" scope="col">ت</th>
               <th scope="col" :aria-sort="sort === 'name' ? 'ascending' : 'none'"><button class="btn-th" :class="{ on: sort === 'name' }" @click="by('name')">الاسم <ic name="chevronDown"/></button></th>
-              <th class="hide-s" scope="col">الرقم الامتحاني</th><th :class="{ 'hide-s': !showCodes }" scope="col">الرمز الشخصي</th><th class="hide-m" scope="col">رقم الهاتف</th><th class="hide-s" scope="col">حضور</th><th scope="col">غياب</th>
+              <th class="hide-s" scope="col">الرقم الامتحاني</th><th :class="{ 'hide-s': !showCodes }" scope="col">الرمز الشخصي</th><th class="hide-m" scope="col">رقم الهاتف</th><th class="hide-s" scope="col">حضور</th><th class="hide-s" scope="col">غياب</th>
               <th scope="col" :aria-sort="sort === 'absence' ? 'descending' : 'none'"><button class="btn-th" :class="{ on: sort === 'absence' }" @click="by('absence')">نسبة الغياب <ic name="chevronDown"/></button></th><th scope="col"><span class="sr-only">أوامر</span></th></tr></thead>
             <tbody>
               <tr v-for="st in students" :key="st.id" class="clickable" @click="historyId = st.id">
-                <td class="n num">{{ st.at }}</td>
+                <td class="n num hide-s">{{ st.at }}</td>
                 <td class="name-cell"><button class="name-btn" @click.stop="historyId = st.id">{{ st.name }}</button><small class="only-s ltr num">{{ st.studentNo }}</small></td>
                 <td class="ltr num hide-s"><span v-if="st.studentNo">{{ st.studentNo }}</span><span v-else class="badge b-absent">لا يوجد</span></td>
                 <td class="ltr num" :class="{ 'hide-s': !showCodes }"><b v-if="showCodes" class="code">{{ st.code }}</b><span v-else class="none" aria-label="الرمز مخفي">••••••</span></td>
                 <td class="muted ltr num hide-m">{{ st.phone }}</td>
                 <td class="num hide-s">{{ st.stats.present + st.stats.late }}</td>
-                <td class="num">{{ st.stats.missed }}<span class="muted small" v-if="st.stats.excused"> + {{ st.stats.excused }} مجاز</span></td>
-                <td><level-tag :level="st.stats.level" :pct="st.stats.total ? st.stats.absencePct : null"/></td>
+                <td class="num hide-s">{{ st.stats.missed }}<span class="muted small" v-if="st.stats.excused"> + {{ st.stats.excused }} مجاز</span></td>
+                <td><level-tag :stats="st.stats"/></td>
                 <td @click.stop>
                   <div class="actions">
                     <button class="btn ghost sm icon" title="الرمز الشخصي" :aria-label="'الرمز الشخصي: ' + st.name" @click="coding = st"><ic name="key"/></button>
                     <button class="btn ghost sm icon" title="تعديل" :aria-label="'تعديل ' + st.name" @click="editing = st"><ic name="pencil"/></button>
-                    <button class="btn ghost sm icon" title="حذف" :aria-label="'حذف ' + st.name" @click="removeStudent(st)"><ic name="trash"/></button>
+                    <button class="btn ghost sm icon hide-s" title="حذف" :aria-label="'حذف ' + st.name" @click="removeStudent(st)"><ic name="trash"/></button>
                   </div>
                 </td>
               </tr>
@@ -233,6 +243,7 @@ export const SessionView = {
         const typed = this.d && this.note !== (this.d.session.note || '');
         this.d = await call('session:get', { id: this.id });
         if (!typed) this.note = this.d.session.note || '';
+        S.here = { title: F.dateMid(this.d.session.startedAt), up: { label: this.d.section.label, id: this.d.section.id } };
       } catch (e) { go('home', {}, { replace: true }); }
     },
     statusOf(s) { return s.record ? s.record.status : 'absent'; },
@@ -279,7 +290,7 @@ export const SessionView = {
     <section class="card sec-hero" :class="d.section.shift">
       <button class="sec-letter" style="border:0;cursor:pointer" :title="'فتح شعبة ' + d.section.label" :aria-label="'فتح شعبة ' + d.section.label" @click="go('section', { id: d.section.id, tab: 'sessions' })">{{ d.section.name }}</button>
       <div class="grow">
-        <h2>{{ F.dateMid(d.session.startedAt) }} <span class="badge" :class="'b-' + d.section.shift">{{ d.section.label }}</span> <span v-if="isLive" class="badge b-live"><span class="live-dot"></span> جارٍ الآن</span></h2>
+        <h2><span class="t">{{ F.dateMid(d.session.startedAt) }}</span> <span class="badge" :class="'b-' + d.section.shift">{{ d.section.label }}</span> <span v-if="isLive" class="badge b-live"><span class="live-dot"></span> جارٍ الآن</span></h2>
         <div class="facts">
           <span><b class="num">{{ F.time(d.session.startedAt) }}</b><template v-if="d.session.endedAt">، {{ F.duration(d.session.endedAt - d.session.startedAt) }}</template></span>
           <span>حاضر <b class="num text-ok">{{ d.counts.present + d.counts.late }}</b><template v-if="d.counts.late"> (منهم {{ d.counts.late }} متأخر)</template></span>
@@ -317,11 +328,11 @@ export const SessionView = {
         </template>
       </div>
       <div class="table-wrap">
-        <table class="table">
+        <table class="table marks">
           <thead><tr><th class="n" scope="col">ت</th><th scope="col">الاسم</th><th scope="col">الحالة</th><th class="hide-s" scope="col">وقت التسجيل</th><th class="hide-s" scope="col">الطريقة</th></tr></thead>
           <tbody>
             <tr v-for="{ s, at } in list" :key="s.id">
-              <td class="n num">{{ at }}</td>
+              <td class="n num hide-s">{{ at }}</td>
               <td class="name-cell">{{ s.name }}</td>
               <td>
                 <div class="seg" role="group" :aria-label="'حالة ' + s.name">

@@ -39,7 +39,7 @@ export const IdentityForm = {
   props: { value: Object, dept: Boolean },
   emits: ['save'],
   data() { return { f: this.fresh(), busy: false, TERMS, year: academicYear() }; },
-  watch: { value() { this.f = this.fresh(); } },
+  watch: { value(now, before) { if (JSON.stringify(now) !== JSON.stringify(before)) this.f = this.fresh(); } },
   methods: {
     fresh() { return { top: '', university: '', college: '', department: '', year: '', term: '', head: '', registrar: '', logo: '', ...(this.value || {}) }; },
     async pick(e) {
@@ -89,7 +89,7 @@ export const RulesForm = {
   props: { value: Object, percents: Boolean, locked: Boolean },
   emits: ['save'],
   data() { return { f: { ...this.value }, PRESETS: RULE_PRESETS }; },
-  watch: { value(v) { this.f = { ...v }; } },
+  watch: { value(now, before) { if (JSON.stringify(now) !== JSON.stringify(before)) this.f = { ...now }; } },
   computed: {
     clean() { return sanitizeRules(this.f, this.value); },
     preset() { const p = RULE_PRESETS.find((x) => SHARES.every((k) => Number(this.f[k] || 0) === x[k])); return p ? p.id : 'own'; },

@@ -89,13 +89,11 @@ export const HomeView = {
           <div class="sec-letter" aria-hidden="true">{{ sec.name }}</div>
           <div>
             <h3><button class="stretch" @click="go('section', { id: sec.id })">شعبة {{ sec.name }}</button>
-              <span v-if="sec.summary.live" class="badge b-live"><span class="live-dot"></span> جارٍ</span></h3>
-            <div class="sec-facts"><span v-if="sec.stage">{{ sec.stage }}</span><span>{{ F.students(sec.summary.students) }}</span><span>{{ F.lectures(sec.summary.sessions) }}</span><span v-if="sec.summary.lastSessionAt">آخرها {{ F.rel(sec.summary.lastSessionAt) }}</span></div>
-            <div class="sec-foot">
-              <meter-bar v-if="sec.summary.sessions" :value="sec.summary.avgAttendance"/>
-              <span v-if="sec.summary.fail" class="badge b-fail">{{ sec.summary.fail }} راسب بالغياب</span>
-              <span v-if="sec.summary.warn" class="badge b-notice">{{ F.count(sec.summary.warn, ['إنذار أو تنبيه واحد', 'إنذاران أو تنبيهان', 'إنذارات وتنبيهات', 'إنذاراً وتنبيهاً', 'إنذار وتنبيه']) }}</span>
-            </div>
+              <span v-if="sec.summary.live" class="badge b-live"><span class="live-dot"></span> جارٍ</span>
+              <span v-if="sec.summary.fail" class="badge b-fail" :title="'راسبون بالغياب: ' + sec.summary.fail"><ic name="xCircle"/>{{ sec.summary.fail }} راسب</span>
+              <span v-if="sec.summary.warn" class="badge b-notice" :title="'بلغوا التنبيه أو الإنذار: ' + sec.summary.warn"><ic name="bell"/>{{ sec.summary.warn }} قيد الإنذار</span></h3>
+            <div class="sec-facts"><span v-if="sec.stage">{{ sec.stage }}</span><span>{{ F.students(sec.summary.students) }}</span><span>{{ F.lectures(sec.summary.sessions) }}</span></div>
+            <div class="sec-foot" v-if="sec.summary.sessions"><meter-bar class="wide" :value="sec.summary.avgAttendance"/><span class="muted small">آخرها {{ F.rel(sec.summary.lastSessionAt) }}</span></div>
           </div>
           <button class="btn primary above" @click="take(sec)" :aria-label="'أخذ الحضور لشعبة ' + sec.label"><ic name="qr"/> أخذ الحضور</button>
         </article>
@@ -105,7 +103,7 @@ export const HomeView = {
       </section>
     </div>
 
-    <div class="panels wide-start mt-16" v-if="term && term.sessions">
+    <div class="panels wide-start even mt-16" v-if="term && term.sessions">
       <section class="card">
         <div class="card-head"><ic name="trend"/><h2 class="grow">الحضور أسبوعاً بعد أسبوع</h2><span class="muted small">متوسط الفصل <b class="num" style="color:var(--text)">{{ F.pct(term.pct) }}</b> في {{ F.lectures(term.sessions) }}</span></div>
         <div class="card-body">
@@ -128,7 +126,7 @@ export const HomeView = {
             <tr v-for="s in atRisk.slice(0, 30)" :key="s.id" class="clickable" @click="go('section', { id: s.sectionId })">
               <td class="name-cell"><button class="name-btn" @click.stop="go('section', { id: s.sectionId })">{{ s.name }}</button><small>{{ s.section }}</small></td>
               <td class="num">{{ F.lectures(s.stats.missed) }}</td>
-              <td><level-tag :level="s.stats.level" :pct="s.stats.absencePct"/></td>
+              <td><level-tag :stats="s.stats"/></td>
             </tr>
           </tbody></table>
         </div>

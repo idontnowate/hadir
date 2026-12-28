@@ -21,7 +21,7 @@ const PersonModal = {
   <modal :title="x.name" wide icon="user" @close="$emit('close')">
     <p class="muted"><span class="ltr num">{{ x.studentNo }}</span><template v-if="x.stage"> · {{ x.stage }}</template> · {{ SHIFT[x.shift] }} · نسبة حضوره في كل المواد <b class="num" style="color:var(--text)">{{ F.pct(x.pct) }}</b></p>
     <div class="table-wrap mt-12"><table class="table"><thead><tr><th>المادة</th><th>الأستاذ</th><th>الشعبة</th><th>غياب بلا عذر</th><th>مجاز</th><th>الحالة</th></tr></thead>
-      <tbody><tr v-for="i in x.items" :key="i.acc + i.sectionId"><td class="name-cell">{{ i.subject }}</td><td>{{ i.teacher }}</td><td>{{ i.section }}</td><td class="num">{{ i.stats.missed }} من {{ i.stats.base }}</td><td class="num">{{ i.stats.excused || '' }}</td><td><level-tag :level="i.stats.level" :pct="i.stats.total ? i.stats.absencePct : null"/></td></tr></tbody></table></div>
+      <tbody><tr v-for="i in x.items" :key="i.acc + i.sectionId"><td class="name-cell">{{ i.subject }}</td><td>{{ i.teacher }}</td><td>{{ i.section }}</td><td class="num">{{ i.stats.missed }} من {{ i.stats.base }}</td><td class="num">{{ i.stats.excused || '' }}</td><td><level-tag :stats="i.stats"/></td></tr></tbody></table></div>
     <template #foot v-if="rows.length"><button class="btn primary" @click="letters"><ic name="letter"/> طباعة كتب التنبيه ({{ rows.length }})</button><button class="btn" @click="$emit('close')">إغلاق</button></template>
   </modal>`,
 };
@@ -34,7 +34,7 @@ const TeacherModal = {
   template: `
   <modal :title="t.teacher + '، ' + t.subject" wide icon="user" @close="$emit('close')">
     <empty v-if="!sections.length" icon="grid" title="لا شعب لديه بعد">تظهر شعبه هنا بعد أن يضيفها في صفحته.</empty>
-    <div class="table-wrap" v-else><table class="table"><thead><tr><th>الشعبة</th><th>الطلبة</th><th>المحاضرات</th><th>نسبة الحضور</th><th>تنبيه</th><th>إنذار</th><th>راسب</th><th></th></tr></thead>
+    <div class="table-wrap" v-else><table class="table"><thead><tr><th>الشعبة</th><th>الطلبة</th><th>المحاضرات</th><th>نسبة الحضور</th><th>تنبيه</th><th>إنذار</th><th>راسب</th><th><span class="sr-only">أوامر</span></th></tr></thead>
       <tbody><tr v-for="s in sections" :key="s.id"><td class="name-cell">{{ s.label }}<small v-if="s.stage">{{ s.stage }}</small></td><td class="num">{{ s.count }}</td><td class="num">{{ s.sessions }}<span class="muted" v-if="s.rules.planned"> من {{ Math.max(s.rules.planned, s.sessions) }}</span></td><td><meter-bar :value="s.pct"/></td><td class="num">{{ s.levels.notice || '' }}</td><td class="num">{{ s.levels.first + s.levels.final || '' }}</td><td class="num">{{ s.levels.fail || '' }}</td><td><button class="btn sm" @click="open(s)">السجل</button></td></tr></tbody></table></div>
   </modal>`,
 };
@@ -281,6 +281,8 @@ export const DeptView = {
       const least = this.least === 'all' ? 0 : LEVEL[this.least].rank;
       return this.v.students.filter((x) => x.rank >= least && (!this.stage || x.stage === this.stage) && (!q || searchKey(x.name).includes(q) || searchKey(x.studentNo).includes(q)));
     },
+    /** Everybody who teaches; a head without sections of their own only follows. */
+    teachers() { return this.v.teachers.filter((x) => x.sections || x.role !== 'head'); },
     waiting() { return (S.dept.members || []).filter((m) => m.role === 'pending'); },
     team() { return (S.dept.members || []).filter((m) => m.role !== 'pending'); },
     both() { const s = new Set((this.v ? this.v.sections : []).map((x) => x.shift)); return s.size > 1; },
@@ -348,9 +350,9 @@ export const DeptView = {
               <div><dt>محاضرة</dt><dd>{{ v.totals.sessions }}</dd></div>
               <div><dt>اليوم</dt><dd>{{ v.totals.today }}</dd></div>
             </dl>
-            <div style="text-align:end">
+            <div class="figures-side">
               <span class="badge b-live" v-if="v.totals.live"><span class="live-dot"></span> يُؤخذ الحضور الآن في {{ F.sections(v.totals.live) }}</span>
-              <div class="muted small" :class="{ 'mt-8': v.totals.live }">{{ v.error ? 'بدون اتصال، آخر البيانات ' : 'حُدّثت ' }}{{ F.rel(v.pulledAt) }} <button class="link" @click="refresh" :disabled="busy">{{ busy ? 'جارٍ التحديث...' : 'تحديث' }}</button></div>
+              <div class="muted small" :class="{ 'mt-8': v.totals.live }">{{ v.error ? 'بدون اتصال، آخر البيانات ' : 'حُدّثت ' }}{{ F.rel(v.pulledAt) }} · <button class="link" @click="refresh" :disabled="busy">{{ busy ? 'جارٍ التحديث...' : 'تحديث الآن' }}</button></div>
             </div>
           </section>
           <div class="card mt-16" v-if="!v.totals.sessions"><empty icon="chart" title="لا توجد محاضرات في القسم بعد">أرسل رمز الانضمام إلى الأساتذة وارفع القوائم الرسمية. تظهر المتابعة هنا مع أول محاضرة.<template #do><button class="btn primary" @click="t = 'members'">رمز الانضمام</button><button class="btn" @click="t = 'lists'">القوائم الرسمية</button></template></empty></div>
@@ -360,11 +362,11 @@ export const DeptView = {
               <section class="card"><div class="card-head"><ic name="users"/><h2 class="grow">الطلبة حسب أشد حالة في مادة</h2></div><div class="card-body"><levels-bar :levels="v.levels"/><button class="link mt-16" @click="least = 'notice'; t = 'students'">عرض من بلغ التنبيه أو أكثر</button></div></section>
             </div>
             <section class="card mt-16"><div class="card-head"><ic name="user"/><h2 class="grow">الأساتذة</h2><button class="btn sm" @click="go('reports', { kind: 'dept' })"><ic name="printer"/> تقرير المتابعة</button></div>
-              <div class="table-wrap"><table class="table"><thead><tr><th>الأستاذ</th><th>الشعب</th><th class="hide-s">الطلبة</th><th>المحاضرات</th><th>نسبة الحضور</th><th class="hide-s">تنبيه وإنذار</th><th class="hide-s">راسب بالغياب</th><th>آخر محاضرة</th></tr></thead>
-                <tbody><tr v-for="x in v.teachers" :key="x.acc" class="clickable" @click="teacher = x"><td class="name-cell"><button class="name-btn" @click.stop="teacher = x">{{ x.teacher }}</button><small>{{ x.subject }}</small></td><td class="num">{{ x.sections }}</td><td class="num hide-s">{{ x.students }}</td><td class="num">{{ x.sessions }}</td><td><meter-bar :value="x.pct"/></td><td class="num hide-s">{{ x.levels.notice + x.levels.first + x.levels.final || '' }}</td><td class="num hide-s">{{ x.levels.fail || '' }}</td><td class="muted">{{ x.lastAt ? F.rel(x.lastAt) : 'لم يبدأ' }}</td></tr></tbody></table></div>
+              <div class="table-wrap" tabindex="0" role="region" aria-label="الأساتذة"><table class="table"><thead><tr><th>الأستاذ</th><th>الشعب</th><th class="hide-s">الطلبة</th><th>المحاضرات</th><th>نسبة الحضور</th><th class="hide-s">تنبيه وإنذار</th><th class="hide-s">راسب بالغياب</th><th>آخر محاضرة</th></tr></thead>
+                <tbody><tr v-for="x in teachers" :key="x.acc" class="clickable" @click="teacher = x"><td class="name-cell"><button class="name-btn" @click.stop="teacher = x">{{ x.teacher }}</button><small>{{ x.subject }}</small></td><td class="num">{{ x.sections }}</td><td class="num hide-s">{{ x.students }}</td><td class="num">{{ x.sessions }}</td><td><meter-bar :value="x.pct"/></td><td class="num hide-s">{{ x.levels.notice + x.levels.first + x.levels.final || '' }}</td><td class="num hide-s">{{ x.levels.fail || '' }}</td><td class="muted">{{ x.lastAt ? F.rel(x.lastAt) : 'لم يبدأ' }}</td></tr></tbody></table></div>
             </section>
             <section class="card mt-16"><div class="card-head"><ic name="history"/><h2>آخر المحاضرات في القسم</h2></div>
-              <div class="table-wrap"><table class="table"><thead><tr><th>الوقت</th><th>المادة</th><th>الشعبة</th><th>الحاضرون</th></tr></thead><tbody><tr v-for="l in v.lectures.slice(0, 12)" :key="l.id"><td class="num">{{ F.weekday(l.at) }} <span class="ltr">{{ F.dayMonth(l.at) }}</span>، {{ F.time(l.at) }}</td><td class="name-cell">{{ l.subject }}<small>{{ l.teacher }}</small></td><td>{{ [l.stage, l.section].filter(Boolean).join('، ') }}</td><td class="num"><span class="badge b-live" v-if="l.status === 'open'"><span class="live-dot"></span> جارٍ</span> {{ l.here }} من {{ l.all }}</td></tr></tbody></table></div>
+              <div class="table-wrap" tabindex="0" role="region" aria-label="آخر المحاضرات"><table class="table"><thead><tr><th>الوقت</th><th>المادة</th><th>الشعبة</th><th>الحاضرون</th></tr></thead><tbody><tr v-for="l in v.lectures.slice(0, 12)" :key="l.id"><td class="num">{{ F.weekday(l.at) }} <span class="ltr">{{ F.dayMonth(l.at) }}</span>، {{ F.time(l.at) }}</td><td class="name-cell">{{ l.subject }}<small>{{ l.teacher }}</small></td><td>{{ [l.stage, l.section].filter(Boolean).join('، ') }}</td><td class="num"><span class="badge b-live" v-if="l.status === 'open'"><span class="live-dot"></span> جارٍ</span> {{ l.here }} من {{ l.all }}</td></tr></tbody></table></div>
             </section>
           </template>
         </template>
@@ -380,9 +382,9 @@ export const DeptView = {
           <button class="btn sm" @click="go('reports', { kind: 'dept-letters' })"><ic name="letter"/> كتب التنبيه</button>
         </div>
         <empty v-if="!people.length" icon="users" :title="v && v.totals.students ? 'لا أحد بهذا البحث' : 'لا يوجد طلبة بعد'"/>
-        <div class="table-wrap" v-else><table class="table"><thead><tr><th>الطالب</th><th class="hide-s">المرحلة</th><th>المواد التي بلغ فيها التنبيه</th><th>الحالة</th></tr></thead>
+        <div class="table-wrap" v-else><table class="table"><thead><tr><th>الطالب</th><th class="hide-s">المرحلة</th><th class="hide-s">المواد التي بلغ فيها التنبيه</th><th>الحالة</th></tr></thead>
           <tbody><tr v-for="x in people.slice(0, limit)" :key="x.key" class="clickable" @click="person = x"><td class="name-cell"><button class="name-btn" @click.stop="person = x">{{ x.name }}</button><small class="ltr num">{{ x.studentNo }}</small></td><td class="hide-s">{{ x.stage }}<div class="muted small">{{ SHIFT[x.shift] }}</div></td>
-            <td><div class="subj"><span v-for="i in warnings(x).slice(0, 4)" :key="i.acc + i.sectionId">{{ i.subject }} <b class="num">{{ i.stats.absencePct }}%</b></span><span class="muted small" style="background:none;padding:0" v-if="!warnings(x).length">في {{ F.count(x.items.length, ['مادة واحدة', 'مادتين', 'مواد', 'مادة', 'مادة']) }}، حضوره {{ F.pct(x.pct) }}</span></div></td><td><level-tag :level="x.level"/></td></tr></tbody></table></div>
+            <td class="hide-s"><div class="subj"><span v-for="i in warnings(x).slice(0, 4)" :key="i.acc + i.sectionId">{{ i.subject }} <b class="num">{{ F.pct(F.share(i.stats)) }}</b></span><span class="muted small" style="background:none;padding:0" v-if="!warnings(x).length">في {{ F.count(x.items.length, ['مادة واحدة', 'مادتين', 'مواد', 'مادة', 'مادة']) }}، حضوره {{ F.pct(x.pct) }}</span></div></td><td><level-tag :level="x.level"/></td></tr></tbody></table></div>
         <div class="center" style="padding:12px" v-if="people.length > limit"><button class="btn sm" @click="limit += 100">عرض المزيد ({{ people.length - limit }})</button></div>
       </section>
 
@@ -390,7 +392,7 @@ export const DeptView = {
         <div class="toolbar"><p class="muted small grow">يأخذ الأساتذة شعبهم من هذه القوائم. وعند تغييرها يصل تنبيه لكل أستاذ ليراجع الفرق.</p>
           <button class="btn sm" v-if="S.dept.lists.length" @click="codes = S.dept.lists"><ic name="key"/> رموز كل الطلبة</button><button class="btn sm primary" @click="upload = true"><ic name="upload"/> رفع القوائم</button></div>
         <empty v-if="!S.dept.lists.length" icon="register" title="لا توجد قوائم رسمية بعد">ارفع ملف شعبة التسجيل مرة واحدة، فتصل الأسماء والرموز إلى كل أستاذ دون أن يكتبها.<template #do><button class="btn primary" @click="upload = true"><ic name="upload"/> رفع القوائم</button></template></empty>
-        <div class="table-wrap" v-else><table class="table"><thead><tr><th>القائمة</th><th>الطلبة</th><th><span class="sr-only">أوامر</span></th></tr></thead><tbody><tr v-for="g in S.dept.lists" :key="g.id" class="clickable" @click="listId = g.id"><td class="name-cell"><button class="name-btn" @click.stop="listId = g.id">{{ [g.stage, g.label].filter(Boolean).join('، ') }}</button></td><td class="num">{{ g.count }}</td><td @click.stop><div class="actions"><button class="btn sm" @click="codes = [g]"><ic name="key"/> الرموز</button><button class="btn sm" @click="listId = g.id"><ic name="pencil"/> تعديل</button></div></td></tr></tbody></table></div>
+        <div class="table-wrap" v-else><table class="table"><thead><tr><th>القائمة</th><th>الطلبة</th><th><span class="sr-only">أوامر</span></th></tr></thead><tbody><tr v-for="g in S.dept.lists" :key="g.id" class="clickable" @click="listId = g.id"><td class="name-cell"><button class="name-btn" @click.stop="listId = g.id">{{ [g.stage, g.label].filter(Boolean).join('، ') }}</button></td><td class="num">{{ g.count }}</td><td @click.stop><div class="actions"><button class="btn sm" :aria-label="'رموز ' + g.label" @click="codes = [g]"><ic name="key"/><span class="hide-s">الرموز</span></button><button class="btn sm hide-s" @click="listId = g.id"><ic name="pencil"/> تعديل</button></div></td></tr></tbody></table></div>
       </section>
 
       <div class="panels wide-start" v-else-if="t === 'members'">

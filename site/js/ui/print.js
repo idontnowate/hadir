@@ -6,6 +6,9 @@ import { F, LEVEL, STATUS } from './store.js';
 
 const MARK = { present: '✓', late: 'ت', excused: 'م', absent: 'غ', pending: '؟' };
 export const ACTION = { notice: 'تنبيه', first: 'إنذار أولي', final: 'إنذار نهائي', fail: 'راسب بالغياب' };
+/** The letter for each level, by its name. */
+export const LETTER = { notice: 'تنبيه', first: 'إنذار أولي', final: 'إنذار نهائي', fail: 'رسوب بالغياب' };
+export const THE_LETTER = { notice: 'التنبيه', first: 'الإنذار الأولي', final: 'الإنذار النهائي', fail: 'الرسوب بالغياب' };
 
 const DocHead = {
   props: { inst: Object, title: String, sub: String, date: { type: Boolean, default: true } },
@@ -69,7 +72,7 @@ const Register = {
           <template v-if="k === chunks.length - 1"><th class="sum">حضور</th><th class="sum">غياب</th><th class="sum">مجاز</th><th class="sum">النسبة</th><th class="act">الإجراء</th></template></tr></thead>
         <tbody><tr v-for="(st, i) in d.students" :key="st.id"><td class="n">{{ i + 1 }}</td><td class="name">{{ st.name }}</td><td class="no ltr">{{ st.studentNo }}</td>
           <td v-for="s in ses" :key="s.id" :class="'m-' + (st.marks[s.id] || 'na')">{{ mark(st, s) }}</td>
-          <template v-if="k === chunks.length - 1"><td>{{ st.stats.present + st.stats.late }}</td><td>{{ st.stats.missed }}</td><td>{{ st.stats.excused }}</td><td class="ltr">{{ st.stats.total ? st.stats.absencePct + '%' : '' }}</td><td class="act">{{ ACTION[st.stats.level] || '' }}</td></template></tr></tbody>
+          <template v-if="k === chunks.length - 1"><td>{{ st.stats.present + st.stats.late }}</td><td>{{ st.stats.missed }}</td><td>{{ st.stats.excused }}</td><td>{{ st.stats.total ? F.pct(st.stats.absencePct) : '' }}</td><td class="act">{{ ACTION[st.stats.level] || '' }}</td></template></tr></tbody>
       </table>
       <p class="doc-note">✓ حاضر &nbsp; ت متأخر &nbsp; م مجاز &nbsp; غ غائب<template v-if="d.students.some((s) => s.stats.pending)"> &nbsp; ؟ بانتظار موافقة الأستاذ</template>. نسبة الغياب من {{ d.rules.planned ? Math.max(d.rules.planned, d.sessions.length) + ' محاضرة مقررة' : 'المحاضرات المقامة' }}.</p>
       <signs :of="signs" v-if="k === chunks.length - 1"/>
@@ -89,11 +92,11 @@ const Absences = {
     <article class="doc landscape">
       <doc-head :inst="d.identity" title="قائمة الغياب والإنذارات" :sub="d.sub"/>
       <facts :of="d.facts"/>
-      <table class="list">
+      <table class="list abs">
         <thead><tr><th class="n">ت</th><th class="name">اسم الطالب</th><th>الرقم الامتحاني</th><th v-if="many">المادة</th><th v-if="many">الأستاذ</th><th>الشعبة</th><th>المقامة من المقررة</th><th>غياب بلا عذر</th><th>الساعات</th><th>مجاز</th><th>نسبة الغياب</th><th>مع المجاز</th><th>الإجراء</th><th class="sig">تبلّغ الطالب</th></tr></thead>
         <tbody>
-          <tr v-for="(r, i) in d.rows" :key="i"><td class="n">{{ i + 1 }}</td><td class="name">{{ r.name }}</td><td class="ltr">{{ r.studentNo }}</td><td v-if="many">{{ r.subject }}</td><td v-if="many">{{ r.teacher }}</td><td>{{ r.section }}</td>
-            <td><span class="ltr">{{ r.stats.total }} / {{ r.stats.base }}</span></td><td>{{ r.stats.missed }}</td><td>{{ r.stats.missed * r.hours }}</td><td>{{ r.stats.excused }}</td><td class="ltr">{{ r.stats.absencePct }}%</td><td class="ltr">{{ r.stats.allAbsencePct }}%</td><td><b>{{ ACTION[r.stats.level] }}</b></td><td></td></tr>
+          <tr v-for="(r, i) in d.rows" :key="i"><td class="n">{{ i + 1 }}</td><td class="name">{{ r.name }}</td><td class="ltr">{{ r.studentNo }}</td><td v-if="many" class="wrap">{{ r.subject }}</td><td v-if="many">{{ r.teacher }}</td><td>{{ r.section.replace(/^شعبة /, '') }}</td>
+            <td><span class="ltr">{{ r.stats.total }} / {{ r.stats.base }}</span></td><td>{{ r.stats.missed }}</td><td>{{ r.stats.missed * r.hours }}</td><td>{{ r.stats.excused }}</td><td>{{ F.pct(r.stats.absencePct) }}</td><td>{{ F.pct(r.stats.allAbsencePct) }}</td><td><b>{{ ACTION[r.stats.level] }}</b></td><td></td></tr>
           <tr v-if="!d.rows.length"><td colspan="14" class="none">لا يوجد طالب بلغ نسبة التنبيه</td></tr>
         </tbody>
       </table>
@@ -107,7 +110,7 @@ const Absences = {
 const Letters = {
   components: parts,
   props: { d: Object },
-  data: () => ({ ACTION }),
+  data: () => ({ LETTER }),
   computed: {
     pages() {
       const out = [];
@@ -117,17 +120,19 @@ const Letters = {
   },
   methods: {
     after(r) {
-      if (r.stats.level === 'fail') return `وبذلك تجاوز غيابك الحد المسموح به في التعليمات الامتحانية (${r.rules.fail}% بلا عذر مشروع، أو ${r.rules.excused}% مع العذر)، فتُعدّ راسباً بالغياب في هذه المادة ما لم يقرر مجلس الكلية خلاف ذلك. راجع القسم خلال أسبوع من تاريخه.`;
-      return `وننبهك إلى أن الطالب يُعدّ راسباً بالغياب في المادة إذا تجاوز غيابه ${r.rules.fail}% من المحاضرات المقررة بلا عذر مشروع، أو ${r.rules.excused}% مع عذر مشروع يقبله مجلس الكلية. ${r.stats.left ? `بقي لك ${F.lectures(r.stats.left)} قبل بلوغ هذا الحد.` : 'أي غياب آخر بلا عذر يجعلك تتجاوز هذا الحد.'}`;
+      const [fail, excused] = [F.pct(r.rules.fail), F.pct(r.rules.excused)];
+      if (r.stats.level === 'fail') return `وبذلك تجاوز غيابك الحد المسموح به في التعليمات الامتحانية (${fail} بلا عذر مشروع، أو ${excused} مع العذر)، فتُعدّ راسباً بالغياب في هذه المادة ما لم يقرر مجلس الكلية خلاف ذلك. راجع القسم خلال أسبوع من تاريخه.`;
+      return `ونذكّرك بأن الطالب يُعدّ راسباً بالغياب في المادة إذا تجاوز غيابه ${fail} من المحاضرات المقررة بلا عذر مشروع، أو ${excused} مع عذر مشروع يقبله مجلس الكلية. ${r.stats.left ? `بقي لك ${F.lectures(r.stats.left)} قبل بلوغ هذا الحد.` : 'أي غياب آخر بلا عذر يجعلك تتجاوز هذا الحد.'}`;
     },
   },
   template: `
     <article class="doc portrait letters" v-for="(page, k) in pages" :key="k">
       <section class="letter" v-for="r in page" :key="r.name + r.subject">
-        <doc-head :inst="d.identity" :title="'م / ' + ACTION[r.stats.level]" :date="false"/>
+        <doc-head :inst="d.identity" :title="'م / ' + LETTER[r.stats.level]" :date="false"/>
         <p class="l-no"><span>العدد: ................</span><span>التاريخ: <b class="ltr">{{ F.dateNum(Date.now()) }}</b></span></p>
         <p>إلى الطالب: <b>{{ r.name }}</b><template v-if="r.studentNo"> &nbsp; الرقم الامتحاني: <b class="ltr">{{ r.studentNo }}</b></template> &nbsp; {{ [r.stage || d.identity.stage, r.section].filter(Boolean).join('، ') }}</p>
-        <p>بلغ غيابك في مادة <b>{{ r.subject }}</b> <b>{{ F.lectures(r.stats.missed) }}</b> بلا عذر مشروع<template v-if="r.stats.excused"> و{{ F.lectures(r.stats.excused) }} مع عذر</template>، أي بنسبة <b class="ltr">{{ r.stats.absencePct }}%</b> من المحاضرات المقررة للفصل ({{ r.stats.base }})، لذا يوجّه إليك هذا الكتاب: <b>{{ ACTION[r.stats.level] }}</b>.</p>
+        <p v-if="r.stats.missed">بلغ غيابك بلا عذر مشروع في مادة <b>{{ r.subject }}</b> <b>{{ F.lectures(r.stats.missed) }}</b>، أي <b>{{ F.pct(r.stats.absencePct) }}</b> من المحاضرات المقررة للفصل ({{ r.stats.base }})<template v-if="r.stats.excused">، ومع الغياب بعذر <b>{{ F.pct(r.stats.allAbsencePct) }}</b></template><template v-if="r.stats.level !== 'fail'">، لذا يوجَّه إليك <b>{{ LETTER[r.stats.level] }}</b></template>.</p>
+        <p v-else>بلغ غيابك بعذر في مادة <b>{{ r.subject }}</b> <b>{{ F.lectures(r.stats.excused) }}</b>، أي <b>{{ F.pct(r.stats.allAbsencePct) }}</b> من المحاضرات المقررة للفصل ({{ r.stats.base }}).</p>
         <p>{{ after(r) }}</p>
         <signs :of="[['أستاذ المادة', r.teacher], ['رئيس القسم', d.identity.head], ['استلام الطالب', '']]"/>
       </section>
@@ -185,10 +190,10 @@ const DeptReport = {
       <facts :of="facts"/>
       <h2>أخذ الحضور حسب الأستاذ</h2>
       <table class="list"><thead><tr><th class="n">ت</th><th class="name">الأستاذ</th><th>المادة</th><th>الشعب</th><th>الطلبة</th><th>المحاضرات</th><th>نسبة الحضور</th><th>آخر محاضرة</th></tr></thead>
-        <tbody><tr v-for="(t, i) in d.view.teachers.filter((x) => x.sections)" :key="t.acc"><td class="n">{{ i + 1 }}</td><td class="name">{{ t.teacher }}</td><td>{{ t.subject }}</td><td>{{ t.sections }}</td><td>{{ t.students }}</td><td>{{ t.sessions }}</td><td class="ltr">{{ F.pct(t.pct) }}</td><td class="ltr">{{ t.lastAt ? F.dateNum(t.lastAt) : 'لم يبدأ' }}</td></tr></tbody></table>
+        <tbody><tr v-for="(t, i) in d.view.teachers.filter((x) => x.sections)" :key="t.acc"><td class="n">{{ i + 1 }}</td><td class="name">{{ t.teacher }}</td><td>{{ t.subject }}</td><td>{{ t.sections }}</td><td>{{ t.students }}</td><td>{{ t.sessions }}</td><td>{{ F.pct(t.pct) }}</td><td class="ltr">{{ t.lastAt ? F.dateNum(t.lastAt) : 'لم يبدأ' }}</td></tr></tbody></table>
       <h2>نسبة الحضور حسب الشعبة والمادة</h2>
       <table class="list"><thead><tr><th class="n">ت</th><th>المرحلة</th><th>الشعبة</th><th class="name">المادة</th><th>المحاضرات</th><th>نسبة الحضور</th><th>تنبيه</th><th>إنذار</th><th>راسب</th></tr></thead>
-        <tbody><tr v-for="(s, i) in d.view.sections" :key="s.acc + s.id"><td class="n">{{ i + 1 }}</td><td>{{ s.stage }}</td><td>{{ s.label }}</td><td class="name">{{ s.subject }}</td><td>{{ s.sessions }}</td><td class="ltr">{{ F.pct(s.pct) }}</td><td>{{ s.levels.notice || '' }}</td><td>{{ s.levels.first + s.levels.final || '' }}</td><td>{{ s.levels.fail || '' }}</td></tr></tbody></table>
+        <tbody><tr v-for="(s, i) in d.view.sections" :key="s.acc + s.id"><td class="n">{{ i + 1 }}</td><td>{{ s.stage }}</td><td>{{ s.label }}</td><td class="name">{{ s.subject }}</td><td>{{ s.sessions }}</td><td>{{ F.pct(s.pct) }}</td><td>{{ s.levels.notice || '' }}</td><td>{{ s.levels.first + s.levels.final || '' }}</td><td>{{ s.levels.fail || '' }}</td></tr></tbody></table>
       <signs :of="[['مسؤول الغياب', d.identity.registrar], ['رئيس القسم', d.identity.head]]"/>
     </article>`,
 };

@@ -5,7 +5,7 @@ import { createHash, createHmac } from 'node:crypto';
 
 import { sha256, hmacSha256, toHex, hexToBytes } from '../site/js/core/sha256.js';
 import { tokenFor, verifyToken, stepAt, parseCode, extractCode, buildUrl } from '../site/js/core/tokens.js';
-import { normalizeName, examKey, phoneKey } from '../site/js/core/arabic.js';
+import { normalizeName, examKey, phoneKey, searchKey } from '../site/js/core/arabic.js';
 import { TeacherData, mergeDoc, cleanCode, firstCode } from '../site/js/core/model.js';
 import { Evaluator } from '../site/js/core/evaluator.js';
 import { rowsToStudents, parseText } from '../site/js/xlsx.js';
@@ -462,9 +462,13 @@ test('absence rules: warnings and failing by the share of the lectures planned f
   assert.equal(level(20, 1, 0, { first: 5, final: 7, notice: 3 }), 'notice');
   assert.equal(level(4, 1, 0, { planned: 0 }), 'fail', 'without a plan: of the lectures held');
   // more lectures than planned: of those held
-  assert.deepEqual(judge({ held: 40, absent: 4, excused: 0 }, { ...DEFAULT_RULES, planned: 30 }), { base: 40, pct: 10, allPct: 10, left: 0, level: 'final' });
+  assert.deepEqual(judge({ held: 40, absent: 4, excused: 0 }, { ...DEFAULT_RULES, planned: 30 }), { base: 40, pct: 10, allPct: 10, left: 0, level: 'final', byExcuse: false });
   assert.equal(judge({ held: 5, absent: 1, excused: 0 }, { ...DEFAULT_RULES, planned: 30 }).left, 2);
   assert.equal(judge({ held: 5, absent: 0, excused: 4 }, { ...DEFAULT_RULES, planned: 30 }).left, 0);
+
+  // failed only because of the excused ones: the share that decided is the one with them
+  assert.deepEqual(judge({ held: 30, absent: 1, excused: 4 }, { ...DEFAULT_RULES, planned: 30 }), { base: 30, pct: 3.3, allPct: 16.7, left: 0, level: 'fail', byExcuse: true });
+  assert.equal(judge({ held: 30, absent: 5, excused: 4 }, { ...DEFAULT_RULES, planned: 30 }).byExcuse, false);
 
   assert.deepEqual(sanitizeRules({ notice: 50, final: 20, fail: 8, excused: 2, planned: -4, hours: 'x' }), { planned: 0, hours: 2, notice: 8, first: 0, final: 8, fail: 8, excused: 8 });
   // settings from before version 3: the ministry's rules, unless the teacher had chosen other percentages
@@ -473,6 +477,35 @@ test('absence rules: warnings and failing by the share of the lectures planned f
   // the department decides about the percentages, the teacher about the lectures
   assert.deepEqual(rulesFor({ absence: { planned: 28, notice: 1, hours: 3 } }, { notice: 3, first: 5, final: 7, fail: 10, excused: 15, planned: 99 }, 12),
     { planned: 12, hours: 3, notice: 3, first: 5, final: 7, fail: 10, excused: 15 });
+});
+
+test('absence rules in words: at which absence each level begins', () => {
+  const { thresholds, rulesText, DEFAULT_RULES, PRESETS } = globalThis.HadirAbsence;
+  const at = (planned, more) => thresholds({ ...DEFAULT_RULES, ...more, planned });
+  // one lecture a week: the second absence is already more than a tenth, so there is no room for a final warning
+  assert.deepEqual(at(15), { notice: 1, fail: 2 });
+  assert.deepEqual(at(30), { notice: 2, final: 3, fail: 4 });
+  assert.deepEqual(at(45), { notice: 3, fail: 5 });
+  assert.deepEqual(at(60), { notice: 3, final: 6, fail: 7 });
+  assert.deepEqual(at(0), {}, 'without a plan there is nothing to say in advance');
+  assert.deepEqual(Object.keys(at(100, PRESETS.find((p) => p.id === 'steps'))), ['notice', 'first', 'final', 'fail']);
+  // every level in words is where judge() puts it
+  const { judge } = globalThis.HadirAbsence;
+  for (const planned of [12, 15, 24, 28, 30, 45, 60]) {
+    const t = at(planned);
+    for (const [level, n] of Object.entries(t)) assert.equal(judge({ held: planned, absent: n }, { ...DEFAULT_RULES, planned }).level, level, `${planned} lectures, ${n} absences`);
+  }
+  assert.equal(rulesText({ ...DEFAULT_RULES }).replace(/\u200e/g, ''), 'تنبيه عند 5%، إنذار نهائي عند 10%، رسوب بالغياب فوق 10% بلا عذر أو 15% مع العذر');
+});
+
+test('searching a name: the letters one types are enough', () => {
+  const has = (name, q) => searchKey(name).includes(searchKey(q));
+  assert.ok(has('أحمد عبد الله الجبوري', 'احمد عبدالله'));
+  assert.ok(has('فاطمة الزهراء', 'فاطمه'));
+  assert.ok(has('مصطفى قاسم', 'مصطفي'));
+  assert.ok(has('20250101', '٢٠٢٥٠١'));
+  assert.ok(!has('أحمد علي', 'حسن'));
+  assert.equal(searchKey(''), '');
 });
 
 test('absence rules in the statistics of a section, in the settings and in a backup', () => {

@@ -21,14 +21,15 @@
       qr = null;
       lastSvg = '';
       $('qr').innerHTML = '';
-      $('sub').textContent = '';
+      $('sub').textContent = $('teacher').textContent = '';
       return cover('<div><h3>لا يوجد أخذ حضور الآن</h3><p class="muted">ابدأ أخذ الحضور من صفحة الأستاذ</p></div>');
     }
     qr = state.qr;
     qrAt = Date.now();
     if (qr) {
       var secs = Math.round(qr.rotateMs / 1000);
-      $('sub').textContent = (state.sub ? state.sub + ' · ' : '') + 'يتغير الرمز كل ' + (secs === 1 ? 'ثانية' : secs === 2 ? 'ثانيتين' : secs + ' ثوانٍ');
+      $('teacher').textContent = state.sub || '';
+      $('sub').textContent = 'يتغير الرمز كل ' + (secs === 1 ? 'ثانية' : secs === 2 ? 'ثانيتين' : secs + ' ثوانٍ');
     }
     if (!qr) return cover('<div class="loader"></div>');
     if (qr.paused) return cover('<div><h3>أخذ الحضور متوقف مؤقتاً</h3></div>');

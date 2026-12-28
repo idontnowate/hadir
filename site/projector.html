@@ -9,22 +9,22 @@
 <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-<div class="projector">
-  <div class="p-head">
-    <h1 id="title">أخذ الحضور</h1>
-    <p id="sub"></p>
-  </div>
+<main class="projector">
   <div class="qr-box">
     <div class="qr-frame"></div>
     <div class="qr-svg" id="qr"></div>
     <div class="qr-cover" id="cover"><div class="loader"></div></div>
   </div>
   <div class="rotate-bar"><i id="bar"></i></div>
-  <div class="p-foot">
-    <span id="hint">امسح الرمز من صفحة الطالب أو بكاميرا الهاتف</span>
-    <span>الحاضرون: <b class="num" id="count">0</b> / <span class="num" id="total">0</span></span>
+  <div class="p-side">
+    <div class="p-head">
+      <h1 id="title">أخذ الحضور</h1>
+      <p id="teacher"></p>
+    </div>
+    <p class="p-hint"><b id="hint">امسح الرمز من صفحة الطالب أو بكاميرا الهاتف</b><span id="sub"></span></p>
+    <p class="p-count"><b class="num" id="count">0</b><span>حاضر من <span class="num" id="total">0</span></span></p>
   </div>
-</div>
+</main>
 <script src="js/projector.js"></script>
 </body>
 </html>

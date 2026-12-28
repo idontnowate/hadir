@@ -1,6 +1,6 @@
 /* نوافذ الشعبة: إضافة الطلاب، وتعديل طالب، وسجل حضوره، وتعديل الشعبة، ومراجعة تغيير القائمة الرسمية. */
 import { S, F, LEVEL, toast, call, ask, print, debounce } from '../ui/store.js';
-import { sortAbsences } from '../ui/print.js';
+import { sortAbsences, LETTER, THE_LETTER } from '../ui/print.js';
 import { examKey } from '../core/arabic.js';
 
 export const STAGES = ['المرحلة الأولى', 'المرحلة الثانية', 'المرحلة الثالثة', 'المرحلة الرابعة', 'المرحلة الخامسة', 'المرحلة السادسة'];
@@ -160,7 +160,7 @@ export const StudentModal = {
 export const HistoryModal = {
   props: { studentId: String },
   emits: ['close'],
-  data() { return { d: null }; },
+  data() { return { d: null, THE_LETTER }; },
   async mounted() { this.d = await call('student:history', { id: this.studentId }); },
   computed: {
     st() { return this.d.student.stats; },
@@ -175,7 +175,7 @@ export const HistoryModal = {
     letter() {
       const { student } = this.d;
       const rows = sortAbsences([{ name: student.name, studentNo: student.studentNo, section: this.section.label, stage: this.section.stage || '', subject: S.account.subject, teacher: S.account.displayName, hours: this.section.rules.hours, rules: this.section.rules, stats: this.st }]);
-      print('letters', { identity: S.identity, rows, fileName: `${LEVEL[this.st.level].action} ${student.name}` });
+      print('letters', { identity: S.identity, rows, fileName: `${LETTER[this.st.level]} ${student.name}` });
     },
   },
   template: `
@@ -186,10 +186,9 @@ export const HistoryModal = {
         <div><dt>حضور</dt><dd>{{ st.present + st.late }}</dd></div>
         <div><dt>غياب بلا عذر</dt><dd>{{ st.missed }}</dd></div>
         <div v-if="st.excused"><dt>غياب بعذر</dt><dd>{{ st.excused }}</dd></div>
-        <div v-if="st.total"><dt>من {{ st.base }} محاضرة</dt><dd>{{ st.absencePct }}%</dd></div>
-        <div style="margin-inline-start:auto;justify-content:center"><level-tag :level="st.level"/></div>
+        <div v-if="st.total"><dt>من {{ st.base }} محاضرة</dt><dd>{{ F.pct(st.absencePct) }}</dd></div>
       </dl>
-      <p class="mt-12" v-if="left">{{ left }}</p>
+      <p class="mt-12"><level-tag :level="st.level"/> <span v-if="left">&nbsp;{{ left }}</span></p>
       <empty v-if="!d.items.length" icon="calendar" title="لا توجد محاضرات مسجّلة بعد"/>
       <div class="preview-list mt-16" style="max-height:330px" tabindex="0" role="region" aria-label="كل المحاضرات" v-else>
         <div v-for="it in d.items" :key="it.sessionId">
@@ -202,7 +201,7 @@ export const HistoryModal = {
         </div>
       </div>
     </template>
-    <template #foot v-if="d && warned"><button class="btn primary" @click="letter"><ic name="letter"/> طباعة كتاب {{ LEVEL[st.level].action === 'راسب بالغياب' ? 'الرسوب بالغياب' : 'ال' + LEVEL[st.level].action }}</button><button class="btn" @click="$emit('close')">إغلاق</button></template>
+    <template #foot v-if="d && warned"><button class="btn primary" @click="letter"><ic name="letter"/> طباعة كتاب {{ THE_LETTER[st.level] }}</button><button class="btn" @click="$emit('close')">إغلاق</button></template>
   </modal>`,
 };
 

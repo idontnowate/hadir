@@ -4,10 +4,14 @@ export const api = window.hadir;
 export const ICONS = window.ICONS;
 
 export const LOCALE = 'ar-IQ-u-nu-latn';
+const two = (n) => String(n).padStart(2, '0');
+const MINUTES = ['دقيقة', 'دقيقتان', 'دقائق', 'دقيقة', 'دقيقة'];
+const HOURS = ['ساعة', 'ساعتان', 'ساعات', 'ساعة', 'ساعة'];
 export const F = {
   date: (t) => new Date(t).toLocaleDateString(LOCALE, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
-  dateNum: (t) => new Date(t).toLocaleDateString(LOCALE, { year: 'numeric', month: '2-digit', day: '2-digit' }),
-  dayMonth: (t) => new Date(t).toLocaleDateString(LOCALE, { day: '2-digit', month: '2-digit' }),
+  // written here and not by the browser: its Arabic dates carry hidden marks that turn the day and the month around
+  dateNum: (t) => `${F.dayMonth(t)}/${new Date(t).getFullYear()}`,
+  dayMonth: (t) => `${two(new Date(t).getDate())}/${two(new Date(t).getMonth() + 1)}`,
   weekday: (t) => new Date(t).toLocaleDateString(LOCALE, { weekday: 'long' }),
   dateMid: (t) => new Date(t).toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' }),
   dateShort: (t) => new Date(t).toLocaleDateString(LOCALE, { day: 'numeric', month: 'short' }),
@@ -18,9 +22,8 @@ export const F = {
   duration(ms) {
     const m = Math.max(0, Math.round(ms / 60000));
     if (m < 1) return 'أقل من دقيقة';
-    if (m < 60) return `${m} دقيقة`;
-    const h = Math.floor(m / 60);
-    return `${h} ساعة${m % 60 ? ` و${m % 60} دقيقة` : ''}`;
+    if (m < 60) return F.count(m, MINUTES);
+    return F.count(Math.floor(m / 60), HOURS) + (m % 60 ? ` و${F.count(m % 60, MINUTES)}` : '');
   },
   clock(ms) {
     const s = Math.max(0, Math.floor(ms / 1000));
@@ -34,10 +37,10 @@ export const F = {
     const d = Date.now() - t;
     const days = Math.floor(d / 86400000);
     if (d < 60000) return 'الآن';
-    if (d < 3600000) return `قبل ${Math.floor(d / 60000)} دقيقة`;
+    if (d < 3600000) return `قبل ${F.count(Math.floor(d / 60000), ['دقيقة', 'دقيقتين', 'دقائق', 'دقيقة', 'دقيقة'])}`;
     if (days < 1) return `اليوم ${F.time(t)}`;
     if (days < 2) return `أمس ${F.time(t)}`;
-    if (days < 7) return `قبل ${days} أيام`;
+    if (days < 7) return days === 2 ? 'قبل يومين' : `قبل ${days} أيام`;
     return F.dateShort(t);
   },
   /** عدد مع معدوده: "طالبان"، "5 طلاب"، "12 طالباً"، "100 طالب" */
@@ -51,7 +54,10 @@ export const F = {
   lectures: (n) => (n ? F.count(n, ['محاضرة واحدة', 'محاضرتان', 'محاضرات', 'محاضرة', 'محاضرة']) : 'لا محاضرات'),
   sections: (n) => (n ? F.count(n, ['شعبة واحدة', 'شعبتان', 'شعب', 'شعبة', 'شعبة']) : 'لا شعب'),
   teachers: (n) => (n ? F.count(n, ['أستاذ واحد', 'أستاذان', 'أساتذة', 'أستاذاً', 'أستاذ']) : 'لا أساتذة'),
-  pct: (v) => (v == null ? '—' : `${v}%`),
+  /** the mark before it keeps the sign after the number, also inside an Arabic sentence */
+  pct: (v) => (v == null ? '—' : `\u200e${v}%`),
+  /** The share of absences that decided the level of a student. */
+  share: (stats) => (!stats.total ? null : stats.byExcuse ? stats.allAbsencePct : stats.absencePct),
   initials(name) {
     const parts = String(name || '').replace(/^(د|أ|م)\.\s*/, '').trim().split(/\s+/);
     return (parts[0] || '?').charAt(0) + (parts[1] ? parts[1].charAt(0) : '');
@@ -95,6 +101,7 @@ export const S = reactive({
   menu: false,
   dept: { role: null, lists: [], members: [] },
   identity: {},
+  here: null, // what the page on the screen says about itself: { title, up: { label, id } }
   print: null,
   demo: !!api.demo,
 });

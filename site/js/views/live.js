@@ -95,11 +95,13 @@ export const LiveView = {
       </div>
       <span class="net-badge" v-if="offline" title="التسجيلات تُحفظ في هواتف الطلاب وتصل عند عودة الاتصال"><ic name="wifiOff"/> بدون إنترنت</span>
       <span class="timer" role="timer" aria-label="الوقت منذ البدء">{{ elapsed }}</span>
+      <div class="live-do">
       <button class="btn" @click="presentMode = !presentMode"><ic :name="presentMode ? 'list' : 'eye'"/> {{ presentMode ? 'إظهار القائمة' : 'وضع العرض' }}</button>
-      <button class="btn" @click="projector"><ic name="monitor"/> {{ live.projectorOpen ? 'إغلاق شاشة العرض' : 'شاشة العرض' }}</button>
-      <button class="btn icon" title="ملء الشاشة (F11)" aria-label="ملء الشاشة" @click="fullscreen"><ic name="maximize"/></button>
+      <button class="btn wide-only" @click="projector"><ic name="monitor"/> {{ live.projectorOpen ? 'إغلاق شاشة العرض' : 'شاشة العرض' }}</button>
+      <button class="btn icon wide-only" title="ملء الشاشة (F11)" aria-label="ملء الشاشة" @click="fullscreen"><ic name="maximize"/></button>
       <button class="btn" @click="pause"><ic :name="paused ? 'play' : 'pause'"/> {{ paused ? 'استئناف' : 'إيقاف مؤقت' }}</button>
       <button class="btn end" @click="end"><ic name="stop"/> إنهاء الحضور</button>
+      </div>
     </div>
     <div class="live-body" :class="{ 'present-mode': presentMode }">
       <div class="card qr-panel">
@@ -123,7 +125,7 @@ export const LiveView = {
         <div class="card counter">
           <div class="ring" role="img" :aria-label="'نسبة الحضور الآن ' + pct + '%'">
             <svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="42" fill="none" stroke="#e3eae8" stroke-width="10"/><circle cx="50" cy="50" r="42" fill="none" stroke="#0d9488" stroke-width="10" stroke-linecap="round" :stroke-dasharray="ringDash" style="transition:stroke-dasharray .5s"/></svg>
-            <span class="num">{{ pct }}%</span>
+            <span class="num">{{ F.pct(pct) }}</span>
           </div>
           <div class="grow">
             <div class="muted" style="font-weight:700">الحاضرون</div>

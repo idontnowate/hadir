@@ -332,8 +332,13 @@ export const SettingsView = {
           <div class="card-head"><ic name="key"/><h2>مفتاح الاسترداد</h2></div>
           <div class="card-body">
             <p class="muted small">الطريقة الوحيدة لاستعادة كلمة المرور إذا نسيتها. إذا ضاع المفتاح فأنشئ مفتاحاً جديداً، ويتوقف القديم.</p>
-            <div class="row mt-12"><button class="btn" @click="askSecret('key')"><ic name="key"/> إنشاء مفتاح جديد</button><span class="grow"></span><button class="btn danger-ghost" @click="askSecret('delete')"><ic name="trash"/> حذف الحساب</button></div>
+            <button class="btn mt-12" @click="askSecret('key')"><ic name="key"/> إنشاء مفتاح جديد</button>
           </div>
+        </section>
+        <section class="card card-pad">
+          <h2 style="font-size:16px">حذف الحساب</h2>
+          <p class="muted small">يُحذف الحساب وكل شعبه وسجلات حضوره نهائياً. نزّل نسخة احتياطية أولاً إن كنت قد تحتاجها.</p>
+          <button class="btn danger-ghost sm mt-12" @click="askSecret('delete')"><ic name="trash"/> حذف الحساب</button>
         </section>
       </div>
     </div>
