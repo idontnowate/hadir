@@ -445,3 +445,71 @@ test('backup restore replaces data and keeps it syncable', () => {
   assert.equal(a.studentsOf(sec.id).length, 1);
   assert.equal(a.studentsOf(sec.id)[0].phone, '07701112233');
 });
+
+test('absence rules: warnings and failing by the share of the lectures planned for the term', () => {
+  const { judge, rulesFor, sanitizeRules, DEFAULT_RULES } = globalThis.HadirAbsence;
+  const level = (held, absent, excused = 0, more = {}) => judge({ held, absent, excused }, { ...DEFAULT_RULES, planned: 30, ...more }).level;
+  assert.equal(level(0, 0), 'none');
+  assert.equal(level(10, 1), 'ok');
+  assert.equal(level(10, 2), 'notice', '6.7%');
+  assert.equal(level(20, 3), 'final', 'exactly 10%');
+  assert.equal(level(20, 4), 'fail', 'more than 10%');
+  assert.equal(level(20, 3, 1), 'final');
+  assert.equal(level(20, 0, 4), 'ok', 'excused absences bring no warning');
+  assert.equal(level(20, 1, 4), 'fail', 'more than 15% with the excused ones');
+  assert.equal(level(20, 3, 0, { first: 5, final: 7, notice: 3 }), 'final');
+  assert.equal(level(20, 2, 0, { first: 5, final: 7, notice: 3 }), 'first');
+  assert.equal(level(20, 1, 0, { first: 5, final: 7, notice: 3 }), 'notice');
+  assert.equal(level(4, 1, 0, { planned: 0 }), 'fail', 'without a plan: of the lectures held');
+  // more lectures than planned: of those held
+  assert.deepEqual(judge({ held: 40, absent: 4, excused: 0 }, { ...DEFAULT_RULES, planned: 30 }), { base: 40, pct: 10, allPct: 10, left: 0, level: 'final' });
+  assert.equal(judge({ held: 5, absent: 1, excused: 0 }, { ...DEFAULT_RULES, planned: 30 }).left, 2);
+  assert.equal(judge({ held: 5, absent: 0, excused: 4 }, { ...DEFAULT_RULES, planned: 30 }).left, 0);
+
+  assert.deepEqual(sanitizeRules({ notice: 50, final: 20, fail: 8, excused: 2, planned: -4, hours: 'x' }), { planned: 0, hours: 2, notice: 8, first: 0, final: 8, fail: 8, excused: 8 });
+  // settings from before version 3: the ministry's rules, unless the teacher had chosen other percentages
+  assert.deepEqual(rulesFor({ warnPercent: 10, failPercent: 15 }), DEFAULT_RULES);
+  assert.deepEqual(rulesFor({ warnPercent: 12, failPercent: 20 }), { planned: 0, hours: 2, notice: 5, first: 0, final: 12, fail: 20, excused: 20 });
+  // the department decides about the percentages, the teacher about the lectures
+  assert.deepEqual(rulesFor({ absence: { planned: 28, notice: 1, hours: 3 } }, { notice: 3, first: 5, final: 7, fail: 10, excused: 15, planned: 99 }, 12),
+    { planned: 12, hours: 3, notice: 3, first: 5, final: 7, fail: 10, excused: 15 });
+});
+
+test('absence rules in the statistics of a section, in the settings and in a backup', () => {
+  let now = Date.UTC(2026, 9, 4, 8);
+  const td = new TeacherData({ clock: () => now });
+  const sec = td.addSection('morning', 'أ');
+  td.addStudents(sec.id, [{ name: 'أحمد علي', studentNo: '1' }, { name: 'زينب كريم', studentNo: '2' }]);
+  const [ahmad, zainab] = td.studentsOf(sec.id);
+  for (let i = 0; i < 6; i++) {
+    now += 86400000;
+    const ses = td.startSession(sec.id, `SESS00000${i}`, now);
+    td.setRecord(ses.id, ahmad.id, { status: 'present', at: now, method: 'manual' });
+    if (i < 3) td.setRecord(ses.id, zainab.id, { status: 'present', at: now, method: 'manual' });
+    if (i === 3) td.setRecord(ses.id, zainab.id, { status: 'excused', at: now, method: 'manual' });
+    now += 3600000;
+    td.endSession(ses.id, now);
+  }
+  let c = td.studentStats(sec.id)[zainab.id];
+  assert.deepEqual([c.total, c.missed, c.excused, c.absencePct, c.allAbsencePct, c.base, c.level], [6, 2, 1, 13.3, 20, 15, 'fail'], '15 lectures planned at first');
+  td.updateSection(sec.id, { planned: 40, stage: ' المرحلة  الثانية ' });
+  c = td.studentStats(sec.id)[zainab.id];
+  assert.deepEqual([c.absencePct, c.level, c.left], [5, 'notice', 2]);
+  td.updateSettings({ absence: { ...td.settings.absence, notice: 6 } });
+  assert.equal(td.studentStats(sec.id)[zainab.id].level, 'ok');
+  td.deptRules = { notice: 3, first: 5, final: 7, fail: 10, excused: 15 };
+  assert.equal(td.studentStats(sec.id)[zainab.id].level, 'first');
+  assert.deepEqual([td.sectionSummary(sec.id).warn, td.sectionSummary(sec.id).fail], [1, 0]);
+
+  td.updateSettings({ inst: { university: ' جامعة  المثال ', logo: 'data:image/png;base64,AAAA', other: 'x' } });
+  assert.deepEqual(td.settings.inst, { university: 'جامعة المثال', logo: 'data:image/png;base64,AAAA' });
+  td.updateSettings({ inst: { logo: 'javascript:alert(1)' } });
+  assert.deepEqual(td.settings.inst, { university: 'جامعة المثال' });
+  const copy = new TeacherData({ clock: () => now });
+  copy.replaceAll(JSON.parse(JSON.stringify(td.exportData())));
+  assert.deepEqual([copy.d.sections[0].stage, copy.d.sections[0].planned, copy.settings.absence.notice, copy.settings.inst.university], ['المرحلة الثانية', 40, 6, 'جامعة المثال']);
+  // and on another device
+  const other = new TeacherData({ clock: () => now });
+  for (const k of td.allKeys()) other.applyDoc(k, JSON.parse(JSON.stringify(td.docData(k))));
+  assert.deepEqual([other.d.sections[0].planned, other.settings.absence.notice, other.settings.inst.university], [40, 6, 'جامعة المثال']);
+});

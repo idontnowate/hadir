@@ -77,6 +77,32 @@ create table if not exists public.hadir_seats (
 );
 create index if not exists hadir_seats_phone on public.hadir_seats(phone);
 
+-- departments: teachers join with the code of the department and a head accepts them. The heads read the attendance of
+-- the teachers they accepted; the official lists of the department are for the accepted teachers only.
+create table if not exists public.hadir_depts (
+  id          uuid primary key default gen_random_uuid(),
+  code        text not null unique,                  -- رمز الانضمام
+  info        jsonb not null default '{}'::jsonb,    -- names, logo and absence rules
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+create table if not exists public.hadir_members (
+  account_id  uuid primary key references public.hadir_accounts(id) on delete cascade,
+  dept_id     uuid not null references public.hadir_depts(id) on delete cascade,
+  role        text not null default 'pending' check (role in ('head', 'teacher', 'pending')),
+  joined_at   timestamptz not null default now()
+);
+create index if not exists hadir_members_dept on public.hadir_members(dept_id);
+create table if not exists public.hadir_lists (
+  dept_id     uuid not null references public.hadir_depts(id) on delete cascade,
+  key         text not null,                         -- grp:<id>, one official list (stage, shift, section)
+  data        jsonb not null,
+  rev         bigint not null,
+  deleted     boolean not null default false,
+  updated_at  timestamptz not null default now(),
+  primary key (dept_id, key)
+);
+
 create table if not exists public.hadir_rate (
   bucket        text primary key,
   hits          int not null,
@@ -89,7 +115,11 @@ alter table public.hadir_docs     enable row level security;
 alter table public.hadir_scans    enable row level security;
 alter table public.hadir_seats    enable row level security;
 alter table public.hadir_rate     enable row level security;
-revoke all on table public.hadir_accounts, public.hadir_logins, public.hadir_docs, public.hadir_scans, public.hadir_seats, public.hadir_rate from public, anon, authenticated;
+alter table public.hadir_depts    enable row level security;
+alter table public.hadir_members  enable row level security;
+alter table public.hadir_lists    enable row level security;
+revoke all on table public.hadir_accounts, public.hadir_logins, public.hadir_docs, public.hadir_scans, public.hadir_seats, public.hadir_rate,
+  public.hadir_depts, public.hadir_members, public.hadir_lists from public, anon, authenticated;
 revoke all on sequence public.hadir_rev_seq from public, anon, authenticated;
 
 -- ---------------------------------------------------------------- helpers (not callable from the website)
@@ -259,7 +289,7 @@ $$;
 -- ---------------------------------------------------------------- public API (called from the website)
 create or replace function public.hadir_time() returns jsonb
 language sql volatile security definer set search_path = public, extensions, pg_temp as $$
-  select jsonb_build_object('now', hadir__ms(), 'app', 'hadir', 'schema', 3)
+  select jsonb_build_object('now', hadir__ms(), 'app', 'hadir', 'schema', 4)
 $$;
 
 create or replace function public.hadir_register(
@@ -429,6 +459,12 @@ begin
   if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
   select * into a from hadir_accounts where id = v_id;
   if a.pw_hash <> crypt(coalesce(p_password, ''), a.pw_hash) then return jsonb_build_object('error', 'BAD_PASSWORD'); end if;
+  if hadir__only_head(v_id) then
+    if exists (select 1 from hadir_members m where m.dept_id = hadir__dept_of(v_id) and m.account_id <> v_id and m.role <> 'pending') then
+      return jsonb_build_object('error', 'LAST_HEAD');  -- the department would have nobody to run it
+    end if;
+    delete from hadir_depts where id = hadir__dept_of(v_id);
+  end if;
   delete from hadir_accounts where id = v_id;
   return jsonb_build_object('ok', true);
 end $$;
@@ -751,6 +787,287 @@ begin
     update hadir_seats set closed_at = now(), next_phone = null, next_at = null where phone = v_phone and closed_at is null;
   end if;
   return hadir__phone_state(v_phone) || jsonb_build_object('now', hadir__ms());
+end $$;
+
+-- the absence rules in the settings of a teacher, in the form of version 3 or the two percentages of the versions before it
+create or replace function public.hadir__rules(p_account uuid) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce((select jsonb_strip_nulls(jsonb_build_object('absence', data #> '{settings,absence}',
+    'warnPercent', data #> '{settings,warnPercent}', 'failPercent', data #> '{settings,failPercent}'))
+    from hadir_docs where account_id = p_account and key = 'acct' and not deleted), '{}'::jsonb)
+$$;
+
+-- The student who is signed in on this phone sees the attendance the teachers recorded, in every subject whose list has
+-- the exam number and the code: the counts, the last lectures and the absence rules (absence.js works out the level).
+create or replace function public.hadir_student_report(p_dev text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_phone text;
+  v_state jsonb;
+  v_items jsonb := '[]'::jsonb;
+  v_rules jsonb;
+  v_dept jsonb;
+  v_sum jsonb;
+  s hadir_seats;
+  a hadir_accounts;
+  st jsonb;
+  sec jsonb;
+begin
+  if coalesce(p_dev, '') !~ '^[A-Za-z0-9_-]{8,64}$' then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  v_phone := hadir__sha(p_dev);
+  v_state := hadir__phone_state(v_phone);
+  if not (v_state ->> 'ok')::boolean then return v_state || jsonb_build_object('now', hadir__ms()); end if;
+  if not hadir__hit('report:' || v_phone, 60, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
+  for s in select * from hadir_seats where phone = v_phone and closed_at is null order by since, account_id limit 40 loop
+    select * into a from hadir_accounts where id = s.account_id;
+    -- the rules of the teacher and of the department (rulesFor in absence.js puts them together)
+    v_rules := hadir__rules(a.id);
+    v_dept := (select p.info -> 'rules' from hadir_members m join hadir_depts p on p.id = m.dept_id where m.account_id = a.id and m.role <> 'pending');
+    for st in select data from hadir_docs where account_id = a.id and key like 'stu:%' and not deleted
+                and hadir__exam_key(data ->> 'studentNo') = s.ex and hadir__exam_key(data ->> 'code') = s.code limit 10 loop
+      select data into sec from hadir_docs where account_id = a.id and key = 'sec:' || (st ->> 'sectionId') and not deleted;
+      continue when sec is null;
+      select jsonb_build_object(
+          'held', count(*),
+          'present', count(*) filter (where x.status = 'present'), 'late', count(*) filter (where x.status = 'late'),
+          'excused', count(*) filter (where x.status = 'excused'), 'pending', count(*) filter (where x.status = 'pending'),
+          'absent', count(*) filter (where x.status = 'absent'),
+          'last', coalesce(jsonb_agg(jsonb_build_object('at', x.at, 'status', x.status) order by x.at desc) filter (where x.n <= 40), '[]'::jsonb))
+        into v_sum
+      from (
+        select (d.data ->> 'startedAt')::numeric as at, coalesce(d.data #>> array['records', st ->> 'id', 'status'], 'absent') as status,
+               row_number() over (order by (d.data ->> 'startedAt')::numeric desc) as n
+        from hadir_docs d
+        where d.account_id = a.id and d.key like 'ses:%' and not d.deleted and d.data ->> 'sectionId' = st ->> 'sectionId' and d.data ->> 'status' = 'closed'
+          -- a student added after a lecture is not counted absent for it
+          and coalesce((st ->> 'createdAt')::numeric, 0) <= coalesce((d.data ->> 'endedAt')::numeric, (d.data ->> 'startedAt')::numeric)
+      ) x;
+      v_items := v_items || jsonb_build_array(v_sum || jsonb_build_object(
+        'id', st ->> 'id', 'subject', a.subject, 'teacher', a.display_name, 'section', sec ->> 'name', 'shift', sec ->> 'shift', 'stage', sec ->> 'stage',
+        'settings', v_rules, 'dept', v_dept, 'planned', sec -> 'planned'));
+    end loop;
+  end loop;
+  return v_state || jsonb_build_object('items', v_items, 'now', hadir__ms());
+end $$;
+
+-- ---------------------------------------------------------------- departments
+create or replace function public.hadir__dept_of(p_account uuid) returns uuid
+language sql stable set search_path = public, pg_temp as $$ select dept_id from hadir_members where account_id = p_account and role <> 'pending' $$;
+
+create or replace function public.hadir__headed(p_account uuid) returns uuid
+language sql stable set search_path = public, pg_temp as $$ select dept_id from hadir_members where account_id = p_account and role = 'head' $$;
+
+create or replace function public.hadir__only_head(p_account uuid) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select exists (select 1 from hadir_members where account_id = p_account and role = 'head')
+     and not exists (select 1 from hadir_members m where m.dept_id = hadir__headed(p_account) and m.role = 'head' and m.account_id <> p_account)
+$$;
+
+-- What an account sees of its department: the name only until a head accepts it; the join code and the members for heads.
+-- "info" (names, rules and the logo) changes rarely: it is left out for a page that has the one of p_at.
+create or replace function public.hadir__dept_json(p_account uuid, p_at numeric default null) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select case when me.role = 'pending' then
+      jsonb_build_object('id', d.id, 'role', me.role, 'joinedAt', hadir__ms(me.joined_at), 'info', jsonb_strip_nulls(jsonb_build_object('department', d.info -> 'department', 'college', d.info -> 'college')))
+    else
+      jsonb_build_object('id', d.id, 'role', me.role, 'joinedAt', hadir__ms(me.joined_at), 'at', hadir__ms(d.updated_at),
+        'lists', (select coalesce(max(l.rev), 0) from hadir_lists l where l.dept_id = d.id),
+        'heads', (select jsonb_agg(a.display_name order by m.joined_at) from hadir_members m join hadir_accounts a on a.id = m.account_id where m.dept_id = d.id and m.role = 'head'))
+      || case when p_at = hadir__ms(d.updated_at) then '{}'::jsonb else jsonb_build_object('info', d.info) end
+      || case when me.role = 'head' then jsonb_build_object('code', d.code, 'members', (
+          select jsonb_agg(jsonb_build_object('id', a.id, 'name', a.display_name, 'subject', a.subject, 'username', a.username, 'role', m.role, 'joinedAt', hadir__ms(m.joined_at)) order by m.joined_at)
+          from hadir_members m join hadir_accounts a on a.id = m.account_id where m.dept_id = d.id)) else '{}'::jsonb end
+    end
+  from hadir_members me join hadir_depts d on d.id = me.dept_id where me.account_id = p_account
+$$;
+
+create or replace function public.hadir__dept_code() returns text
+language plpgsql volatile set search_path = public, extensions, pg_temp as $$
+declare c text;
+begin
+  loop
+    c := hadir__rand(8, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789');
+    exit when not exists (select 1 from hadir_depts where code = c);
+  end loop;
+  return c;
+end $$;
+
+create or replace function public.hadir__dept_info_ok(p_info jsonb) returns boolean
+language sql immutable as $$
+  select jsonb_typeof(p_info) = 'object' and octet_length(p_info::text) <= 200000 and length(btrim(coalesce(p_info ->> 'department', ''))) between 2 and 90
+$$;
+
+create or replace function public.hadir_dept(p_token text, p_at numeric default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare v_id uuid := hadir__auth(p_token);
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  return jsonb_build_object('dept', hadir__dept_json(v_id, p_at), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_dept_create(p_token text, p_info jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if not coalesce(hadir__dept_info_ok(p_info), false) then return jsonb_build_object('error', 'BAD_DEPT'); end if;
+  perform 1 from hadir_accounts where id = v_id for update;
+  if exists (select 1 from hadir_members where account_id = v_id) then return jsonb_build_object('error', 'IN_DEPT'); end if;
+  if not hadir__hit('dept:' || v_id, 10, interval '1 day') then return jsonb_build_object('error', 'RATE'); end if;
+  insert into hadir_depts (code, info) values (hadir__dept_code(), p_info) returning id into v_dept;
+  insert into hadir_members (account_id, dept_id, role) values (v_id, v_dept, 'head');
+  return jsonb_build_object('dept', hadir__dept_json(v_id), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_dept_join(p_token text, p_code text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if not hadir__hit('join:' || v_id, 10, interval '10 minutes') or not hadir__hit('join:' || hadir__client_ip(), 60, interval '10 minutes') then
+    return jsonb_build_object('error', 'RATE');
+  end if;
+  perform 1 from hadir_accounts where id = v_id for update;
+  if exists (select 1 from hadir_members where account_id = v_id) then return jsonb_build_object('error', 'IN_DEPT'); end if;
+  select id into v_dept from hadir_depts where code = hadir__norm_key(p_code);
+  if v_dept is null then return jsonb_build_object('error', 'BAD_JOIN'); end if;
+  if (select count(*) from hadir_members where dept_id = v_dept) >= 400 then return jsonb_build_object('error', 'FULL'); end if;
+  insert into hadir_members (account_id, dept_id) values (v_id, v_dept);
+  return jsonb_build_object('dept', hadir__dept_json(v_id), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_dept_save(p_token text, p_info jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid := hadir__headed(v_id);
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_dept is null then return jsonb_build_object('error', 'NOT_HEAD'); end if;
+  if not coalesce(hadir__dept_info_ok(p_info), false) then return jsonb_build_object('error', 'BAD_DEPT'); end if;
+  update hadir_depts set info = p_info, updated_at = now() where id = v_dept;
+  return jsonb_build_object('dept', hadir__dept_json(v_id), 'now', hadir__ms());
+end $$;
+
+-- a new join code: the old one stops working; the members stay
+create or replace function public.hadir_dept_code(p_token text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid := hadir__headed(v_id);
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_dept is null then return jsonb_build_object('error', 'NOT_HEAD'); end if;
+  update hadir_depts set code = hadir__dept_code() where id = v_dept;
+  return jsonb_build_object('dept', hadir__dept_json(v_id), 'now', hadir__ms());
+end $$;
+
+-- accept (teacher), promote (head), or remove (none) a member; everybody can remove themselves
+create or replace function public.hadir_dept_member(p_token text, p_account uuid, p_role text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if p_role is null or p_role not in ('head', 'teacher', 'none') then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  select dept_id into v_dept from hadir_members where account_id = p_account;
+  if v_dept is null then return jsonb_build_object('error', 'NOT_FOUND'); end if;
+  perform 1 from hadir_depts where id = v_dept for update;  -- one change at a time, so that a head always remains
+  if hadir__headed(v_id) is distinct from v_dept and not (v_id = p_account and p_role = 'none') then return jsonb_build_object('error', 'NOT_HEAD'); end if;
+  if p_role <> 'head' and hadir__only_head(p_account) then return jsonb_build_object('error', 'LAST_HEAD'); end if;
+  if p_role = 'none' then delete from hadir_members where account_id = p_account;
+  else update hadir_members set role = p_role where account_id = p_account;
+  end if;
+  return jsonb_build_object('dept', hadir__dept_json(v_id), 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_dept_delete(p_token text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid := hadir__headed(v_id);
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_dept is null then return jsonb_build_object('error', 'NOT_HEAD'); end if;
+  if not exists (select 1 from hadir_accounts where id = v_id and pw_hash = crypt(coalesce(p_password, ''), pw_hash)) then return jsonb_build_object('error', 'BAD_PASSWORD'); end if;
+  delete from hadir_depts where id = v_dept;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- What a head reads of the accepted teachers: documents changed since the revision of each one (p_since: {account id: rev}).
+-- The secret of the QR codes, the students' personal codes and the phones' ids stay with the teacher.
+create or replace function public.hadir_dept_pull(p_token text, p_since jsonb default '{}'::jsonb, p_at numeric default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid := hadir__headed(v_id);
+  v_docs jsonb;
+  v_n int;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_dept is null then return jsonb_build_object('error', 'NOT_HEAD'); end if;
+  if jsonb_typeof(coalesce(p_since, '{}'::jsonb)) <> 'object' then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  select coalesce(jsonb_agg(jsonb_build_object('acc', x.account_id, 'key', x.key, 'rev', x.rev, 'deleted', x.deleted, 'data',
+      case when x.deleted then x.data
+        when x.key like 'ses:%' then (x.data - 'secret' - 'records') || jsonb_build_object('records', (
+          select coalesce(jsonb_object_agg(r.key, jsonb_build_object('status', r.value -> 'status')), '{}'::jsonb)
+          from jsonb_each(case when jsonb_typeof(x.data -> 'records') = 'object' then x.data -> 'records' else '{}'::jsonb end) r))
+        when x.key like 'stu:%' then x.data - 'code' - 'cu' - 'notes'
+        when x.key = 'acct' then jsonb_build_object('profile', x.data -> 'profile', 'settings', hadir__rules(x.account_id))
+        else x.data end) order by x.account_id, x.rev), '[]'::jsonb), count(*)
+    into v_docs, v_n
+  from (
+    select d.* from hadir_members m join hadir_docs d on d.account_id = m.account_id
+    where m.dept_id = v_dept and m.role <> 'pending'
+      and d.rev > case when (p_since ->> m.account_id::text) ~ '^[0-9]{1,18}$' then (p_since ->> m.account_id::text)::bigint else 0 end
+    order by d.account_id, d.rev limit 500
+  ) x;
+  return jsonb_build_object('docs', v_docs, 'more', v_n >= 500, 'now', hadir__ms())
+    || case when v_n >= 500 then '{}'::jsonb else jsonb_build_object('dept', hadir__dept_json(v_id, p_at)) end;
+end $$;
+
+-- the official lists of the department, for the accepted teachers
+create or replace function public.hadir_dept_lists(p_token text, p_since bigint default 0) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid := hadir__dept_of(v_id);
+  v_docs jsonb;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_dept is null then return jsonb_build_object('error', 'NO_DEPT'); end if;
+  select coalesce(jsonb_agg(jsonb_build_object('key', l.key, 'data', l.data, 'rev', l.rev, 'deleted', l.deleted) order by l.rev), '[]'::jsonb) into v_docs
+  from (select * from hadir_lists where dept_id = v_dept and rev > coalesce(p_since, 0) order by rev limit 200) l;
+  return jsonb_build_object('docs', v_docs, 'more', jsonb_array_length(v_docs) >= 200, 'now', hadir__ms());
+end $$;
+
+create or replace function public.hadir_dept_list_save(p_token text, p_docs jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare
+  v_id uuid := hadir__auth(p_token);
+  v_dept uuid := hadir__headed(v_id);
+  d jsonb;
+  v_n int := 0;
+begin
+  if v_id is null then return jsonb_build_object('error', 'AUTH'); end if;
+  if v_dept is null then return jsonb_build_object('error', 'NOT_HEAD'); end if;
+  if jsonb_typeof(p_docs) <> 'array' or jsonb_array_length(p_docs) > 50 then return jsonb_build_object('error', 'BAD_INPUT'); end if;
+  perform 1 from hadir_depts where id = v_dept for update;
+  for d in select * from jsonb_array_elements(p_docs) loop
+    if coalesce(d ->> 'key', '') !~ '^grp:[A-Za-z0-9_-]{4,40}$' or jsonb_typeof(d -> 'data') <> 'object' or octet_length((d -> 'data')::text) > 262144 then
+      return jsonb_build_object('error', 'BAD_INPUT');
+    end if;
+    insert into hadir_lists (dept_id, key, data, rev, deleted)
+    values (v_dept, d ->> 'key', d -> 'data', nextval('hadir_rev_seq'), coalesce((d ->> 'deleted')::boolean, false))
+    on conflict (dept_id, key) do update set data = excluded.data, rev = excluded.rev, deleted = excluded.deleted, updated_at = now();
+    v_n := v_n + 1;
+  end loop;
+  return jsonb_build_object('n', v_n, 'lists', (select coalesce(max(rev), 0) from hadir_lists where dept_id = v_dept), 'now', hadir__ms());
 end $$;
 
 -- ---------------------------------------------------------------- permissions

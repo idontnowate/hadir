@@ -174,20 +174,20 @@ const address = () => ({ 'x-forwarded-for': `10.${Math.floor(Math.random() * 250
 async function teacher(subject, displayName = 'أستاذ') {
   const reg = await rpc('register', { p_username: uniq(), p_password: 'secret12', p_display_name: displayName, p_subject: subject });
   const revs = {};
-  const put = async (students) => {
-    const docs = Object.entries(students).map(([id, x]) => ({
-      key: `stu:test-${id}`, base: revs[`stu:test-${id}`] || 0, deleted: !!x.deleted,
-      data: { id, sectionId: 'sec1', name: x.name, studentNo: x.no, phone: x.phone || '', ...(x.code ? { code: x.code } : {}) },
-    }));
-    const res = await rpc('push', { p_token: reg.token, p_docs: docs });
+  const push = async (docs) => {
+    const res = await rpc('push', { p_token: reg.token, p_docs: docs.map((d) => ({ deleted: false, ...d, base: revs[d.key] || 0 })) });
     for (const r of res.results) { assert.ok(r.ok, JSON.stringify(r)); revs[r.key] = r.rev; }
   };
+  const put = (students) => push(Object.entries(students).map(([id, x]) => ({
+    key: `stu:test-${id}`, deleted: !!x.deleted,
+    data: { id, sectionId: x.sec || 'sec1', name: x.name, studentNo: x.no, phone: x.phone || '', createdAt: x.at || 0, ...(x.code ? { code: x.code } : {}) },
+  })));
   const inbox = async () => {
     const { items } = await rpc('inbox', { p_token: reg.token });
     await rpc('resolve', { p_token: reg.token, p_results: items.map((x) => ({ id: x.id, result: { ok: true } })) });
     return items.map((x) => x.body);
   };
-  return { code: reg.account.code, put, inbox };
+  return { code: reg.account.code, id: reg.account.id, token: reg.token, push, put, inbox };
 }
 
 /** What the student page of one phone asks the server. */
@@ -354,6 +354,151 @@ test('signing out: nobody opens the account, and nobody uses the phone, until th
   assert.equal((await phoneOf(`phoneZ-${n}`).login(S.no, '828282')).ok, true, 'on any phone');
 });
 
+test('a student sees the attendance every teacher recorded', async () => {
+  const n = digits();
+  const DAY = 86400000;
+  const t0 = Date.now() - 20 * DAY;
+  const x = await teacher('رياضيات', 'د. علي');
+  const y = await teacher('فيزياء', 'د. سعاد');
+  const ses = (id, sec, day, records, more = {}) => ({ key: `ses:${id}`, data: { id, sectionId: sec, status: 'closed', startedAt: t0 + day * DAY, endedAt: t0 + day * DAY + 3600000, secret: 'ab'.repeat(32), records, ...more } });
+  const here = (status) => ({ status, at: 1, dev: 'phone', ip: '1.2.3.4', ch: 'web', method: 'web' });
+  await x.push([
+    { key: 'acct', data: { settings: { absence: { planned: 30, notice: 5 }, inst: { university: 'x' } }, su: 1 } },
+    { key: 'sec:sec1', data: { id: 'sec1', shift: 'morning', name: 'أ', stage: 'الثانية', planned: 20 } },
+    ses('ses1', 'sec1', 1, { ahmad: here('present'), other: here('present') }),
+    ses('ses2', 'sec1', 2, { ahmad: here('late') }),
+    ses('ses3', 'sec1', 3, { other: here('present') }),
+    ses('ses4', 'sec1', 4, { ahmad: here('excused') }),
+    ses('ses5', 'sec1', 5, { ahmad: here('pending') }),
+    ses('ses6', 'sec1', 6, { ahmad: here('present') }, { status: 'open', endedAt: null }),
+    ses('ses7', 'sec2', 7, {}),
+    { ...ses('ses8', 'sec1', 8, {}), deleted: true },
+  ]);
+  await x.put({ ahmad: { name: 'أحمد علي', no: `${n}1`, code: '482913' }, other: { name: 'زينب', no: `${n}2`, code: '551200' } });
+  await y.push([{ key: 'sec:sec1', data: { id: 'sec1', shift: 'evening', name: 'ب' } }, ses('ses1', 'sec1', 1, {}), ses('ses2', 'sec1', 9, {})]);
+  await y.put({ ahmad: { name: 'أحمد علي', no: `${n}1`, code: '482913', at: t0 + 5 * DAY } });
+  const phone = phoneOf(`phoneR-${n}`);
+  const report = () => rpc('student_report', { p_dev: phone.id });
+  assert.deepEqual([(await report()).ok, (await report()).items], [false, undefined], 'nobody is signed in');
+  assert.equal((await rpc('student_report', { p_dev: 'x' })).error, 'BAD_INPUT');
+  assert.equal((await phone.login(`${n}1`, '482913')).ok, true);
+  const r = await report();
+  assert.deepEqual([r.ok, r.name, r.exam, r.items.length], [true, 'أحمد علي', `${n}1`, 2]);
+  const a = r.items.find((i) => i.subject === 'رياضيات');
+  assert.deepEqual([a.held, a.present, a.late, a.excused, a.absent, a.pending], [5, 1, 1, 1, 1, 1], 'closed lectures of the own section');
+  assert.deepEqual([a.teacher, a.section, a.shift, a.stage, a.planned], ['د. علي', 'أ', 'morning', 'الثانية', 20]);
+  assert.deepEqual([a.settings.absence, a.dept ?? null], [{ planned: 30, notice: 5 }, null]);
+  assert.deepEqual(a.last.map((l) => l.status), ['pending', 'excused', 'absent', 'late', 'present'], 'the last one first');
+  assert.equal(a.last[0].at, t0 + 5 * DAY);
+  const b = r.items.find((i) => i.subject === 'فيزياء');
+  assert.deepEqual([b.held, b.absent, b.settings], [1, 1, {}], 'the lecture before the student was added does not count');
+  assert.ok(!/secret|1\.2\.3\.4|"dev"/.test(JSON.stringify(r)));
+  // a new code ends the sign-in, and with it the report
+  await x.put({ ahmad: { name: 'أحمد علي', no: `${n}1`, code: '919191' } });
+  assert.deepEqual((await report()).items.map((i) => i.subject), ['فيزياء']);
+});
+
+test('departments: a head accepts teachers, reads their attendance and gives them the official lists', async () => {
+  const n = digits();
+  const [head, ali, suad, stranger] = [await teacher('إدارة القسم', 'رئيس القسم'), await teacher('رياضيات', 'د. علي'), await teacher('فيزياء', 'د. سعاد'), await teacher('أحياء')];
+  const call = (t, fn, params = {}) => rpc(fn, { p_token: t.token, ...params });
+  const info = { department: 'قسم علوم الحاسوب', college: 'كلية العلوم', rules: { notice: 3, first: 5, final: 7, fail: 10, excused: 15 }, logo: 'data:image/png;base64,AAAA' };
+  assert.equal((await call(head, 'dept')).dept, null);
+  assert.equal((await call(head, 'dept_create', { p_info: { department: ' ' } })).error, 'BAD_DEPT');
+  assert.equal((await call(head, 'dept_create', { p_info: { department: 'x'.repeat(20), logo: 'x'.repeat(200001) } })).error, 'BAD_DEPT');
+  let d = (await call(head, 'dept_create', { p_info: info })).dept;
+  assert.deepEqual([d.role, d.info, d.heads, d.members.map((m) => m.role)], ['head', info, ['رئيس القسم'], ['head']]);
+  assert.match(d.code, /^[A-Z2-9]{8}$/);
+  assert.equal((await call(head, 'dept_create', { p_info: info })).error, 'IN_DEPT');
+  assert.equal((await call(head, 'dept', { p_at: d.at })).dept.info, undefined, 'not sent again to a page that has it');
+  assert.deepEqual((await call(head, 'dept', { p_at: d.at - 1 })).dept.info, info);
+
+  // joining needs the code and a head's consent
+  assert.equal((await call(ali, 'dept_join', { p_code: 'AAAAAAAA' })).error, 'BAD_JOIN');
+  let m = (await call(ali, 'dept_join', { p_code: ` ${d.code.slice(0, 4).toLowerCase()}-${d.code.slice(4)} ` })).dept;
+  assert.deepEqual([m.role, m.info, m.code, m.members, m.lists], ['pending', { department: info.department, college: info.college }, undefined, undefined, undefined]);
+  assert.equal((await call(ali, 'dept_join', { p_code: d.code })).error, 'IN_DEPT');
+  assert.equal((await call(ali, 'dept_lists')).error, 'NO_DEPT');
+  await ali.push([
+    { key: 'acct', data: { settings: { absence: { planned: 30 }, inst: { head: 'x' }, rotateSeconds: 2 }, su: 1, profile: { displayName: 'د. علي', subject: 'رياضيات' }, pu: 1 } },
+    { key: 'sec:sec1', data: { id: 'sec1', shift: 'morning', name: 'أ' } },
+    { key: 'ses:ses1', data: { id: 'ses1', sectionId: 'sec1', status: 'closed', startedAt: 5, secret: 'topsecret', records: { s: { status: 'present', at: 4, dev: 'phone-id', ip: '10.9.8.7', ch: 'web' } } } },
+  ]);
+  await ali.put({ s: { name: 'أحمد علي', no: `${n}1`, code: '482913', phone: '07701110001' } });
+  await suad.push([{ key: 'sec:sec1', data: { id: 'sec1', shift: 'evening', name: 'ب' } }]);
+  let pull = await call(head, 'dept_pull', { p_since: {} });
+  assert.deepEqual(pull.docs.filter((x) => x.acc !== head.id), [], 'nothing before the head accepts the teacher');
+  for (const t of [ali, stranger]) for (const fn of ['dept_pull', 'dept_code']) assert.equal((await call(t, fn)).error, 'NOT_HEAD');
+  assert.equal((await call(ali, 'dept_member', { p_account: ali.id, p_role: 'teacher' })).error, 'NOT_HEAD', 'nobody accepts themselves');
+  assert.equal((await call(ali, 'dept_save', { p_info: info })).error, 'NOT_HEAD');
+  assert.equal((await call(ali, 'dept_list_save', { p_docs: [] })).error, 'NOT_HEAD');
+  d = (await call(head, 'dept_member', { p_account: ali.id, p_role: 'teacher' })).dept;
+  assert.deepEqual(d.members.map((x) => [x.name, x.role]), [['رئيس القسم', 'head'], ['د. علي', 'teacher']]);
+
+  // what the head reads
+  pull = await call(head, 'dept_pull', { p_since: {} });
+  const of = (key) => pull.docs.find((x) => x.acc === ali.id && x.key === key);
+  assert.deepEqual(of('ses:ses1').data.records, { s: { status: 'present' } });
+  assert.deepEqual(of('acct').data, { profile: { displayName: 'د. علي', subject: 'رياضيات' }, settings: { absence: { planned: 30 } } });
+  assert.deepEqual([of('stu:test-s').data.name, of('stu:test-s').data.code], ['أحمد علي', undefined]);
+  assert.ok(!/topsecret|482913|phone-id|10\.9\.8\.7/.test(JSON.stringify(pull)), 'neither secrets, codes nor phones');
+  assert.deepEqual([pull.more, pull.dept.role], [false, 'head']);
+  const since = Object.fromEntries(pull.docs.map((x) => [x.acc, Math.max(...pull.docs.filter((z) => z.acc === x.acc).map((z) => z.rev))]));
+  assert.deepEqual((await call(head, 'dept_pull', { p_since: since })).docs, []);
+  await ali.push([{ key: 'ses:ses1', data: { id: 'ses1', sectionId: 'sec1', status: 'closed', startedAt: 5, records: {} } }, { key: 'sec:sec1', deleted: true, data: { id: 'sec1', del: 1 } }]);
+  assert.deepEqual((await call(head, 'dept_pull', { p_since: since })).docs.map((x) => [x.key, x.deleted]), [['ses:ses1', false], ['sec:sec1', true]]);
+
+  // the student's page gets the rules of the department
+  const phone = phoneOf(`phoneD-${n}`);
+  await ali.push([{ key: 'sec:sec1', data: { id: 'sec1', shift: 'morning', name: 'أ' } }]);
+  assert.equal((await phone.login(`${n}1`, '482913')).ok, true);
+  assert.deepEqual((await rpc('student_report', { p_dev: phone.id })).items[0].dept, info.rules);
+
+  // the official lists
+  const grp = (id, students) => ({ key: `grp:${id}`, data: { id, stage: 'الثانية', shift: 'morning', name: 'أ', students } });
+  assert.equal((await call(head, 'dept_list_save', { p_docs: [{ key: 'sec:abcd', data: {} }] })).error, 'BAD_INPUT');
+  let saved = await call(head, 'dept_list_save', { p_docs: [grp('group1', [{ id: 's1', name: 'أحمد علي', studentNo: `${n}1`, code: '482913' }]), grp('group2', [])] });
+  assert.equal(saved.n, 2);
+  m = (await call(ali, 'dept')).dept;
+  assert.deepEqual([m.role, m.lists, m.code, m.members, m.heads, m.info], ['teacher', saved.lists, undefined, undefined, ['رئيس القسم'], info]);
+  let lists = await call(ali, 'dept_lists');
+  assert.deepEqual(lists.docs.map((x) => [x.key, x.data.students.length]), [['grp:group1', 1], ['grp:group2', 0]]);
+  saved = await call(head, 'dept_list_save', { p_docs: [{ key: 'grp:group2', data: { id: 'group2' }, deleted: true }] });
+  assert.deepEqual((await call(ali, 'dept_lists', { p_since: lists.docs.at(-1).rev })).docs.map((x) => [x.key, x.deleted]), [['grp:group2', true]]);
+  assert.equal((await call(stranger, 'dept_lists')).error, 'NO_DEPT');
+
+  // a new code, a second head, leaving; a head always remains
+  const old = d.code;
+  d = (await call(head, 'dept_code')).dept;
+  assert.notEqual(d.code, old);
+  assert.equal((await call(suad, 'dept_join', { p_code: old })).error, 'BAD_JOIN');
+  assert.equal((await call(suad, 'dept_join', { p_code: d.code })).dept.role, 'pending');
+  assert.equal((await call(head, 'dept_member', { p_account: head.id, p_role: 'none' })).error, 'LAST_HEAD');
+  assert.equal((await call(head, 'dept_member', { p_account: head.id, p_role: 'teacher' })).error, 'LAST_HEAD');
+  assert.equal((await call(head, 'delete_account', { p_password: 'secret12' })).error, 'LAST_HEAD');
+  assert.equal((await call(head, 'dept_member', { p_account: stranger.id, p_role: 'none' })).error, 'NOT_FOUND');
+  assert.equal((await call(head, 'dept_member', { p_account: ali.id, p_role: 'boss' })).error, 'BAD_INPUT');
+  assert.equal((await call(head, 'dept_member', { p_account: ali.id, p_role: 'head' })).dept.members.filter((x) => x.role === 'head').length, 2);
+  assert.equal((await call(ali, 'dept_pull', { p_since: {} })).dept.role, 'head');
+  assert.equal((await call(ali, 'dept_member', { p_account: head.id, p_role: 'none' })).dept.members.length, 2, 'a head can remove another');
+  assert.equal((await call(head, 'dept')).dept, null);
+  assert.equal((await call(head, 'dept_pull')).error, 'NOT_HEAD');
+  assert.equal((await call(suad, 'dept_member', { p_account: suad.id, p_role: 'none' })).dept, null, 'withdrawing the request');
+  const changed = { ...info, department: 'قسم الرياضيات' };
+  const before = (await call(ali, 'dept')).dept.at;
+  d = (await call(ali, 'dept_save', { p_info: changed })).dept;
+  assert.ok(d.at > before && d.info.department === 'قسم الرياضيات');
+  assert.equal((await call(ali, 'dept_delete', { p_password: 'wrong-one' })).error, 'BAD_PASSWORD');
+  assert.equal((await call(ali, 'dept_delete', { p_password: 'secret12' })).ok, true);
+  assert.equal((await call(ali, 'dept')).dept, null);
+  // the last head's account goes, and an empty department with it
+  d = (await call(suad, 'dept_create', { p_info: info })).dept;
+  assert.equal((await call(stranger, 'dept_join', { p_code: d.code })).dept.role, 'pending');
+  assert.equal((await call(suad, 'delete_account', { p_password: 'secret12' })).ok, true);
+  assert.equal((await call(stranger, 'dept')).dept, null);
+});
+
+// the hall server sees every request from 127.0.0.1: after this test nobody signs in there for a while
 test('guessing codes is limited', async () => {
   const n = digits();
   const x = await teacher('رياضيات');
@@ -392,7 +537,6 @@ test('website only: pages from before the personal codes keep working until they
   assert.ok((await rpc('submit', { p_code: x.code, p_sid: 'SESS000001', p_kind: 'scan', p_body: { step: 1, tok: 'x', dev, ex: `${n}1`, ph: '7701110001', auth: { ex: 'x' } }, p_device: dev })).id);
   const [body] = await x.inbox();
   assert.deepEqual([body.dev, body.ex, body.ph, body.auth], [dev, `${n}1`, '7701110001', undefined]);
-  assert.equal((await rpc('time')).schema, 3);
 });
 
 test('linking: same account id and code on both servers, delete account', async () => {

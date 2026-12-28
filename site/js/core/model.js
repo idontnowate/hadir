@@ -10,6 +10,9 @@
 import { randomId, randomHex, randomCode, cleanText, toInt, AppError, SECTION_LETTERS, stableStringify } from './util.js';
 import { normalizeName, examKey, phoneKey, compact } from './arabic.js';
 import { hmacSha256 } from './sha256.js';
+import './absence.js';
+
+export const { DEFAULT_RULES, PRESETS: RULE_PRESETS, LEVELS, sanitizeRules, savedRules, percentsOf, rulesFor, judge } = globalThis.HadirAbsence;
 
 /**
  * What to do with a scan the phone saved offline and sent later:
@@ -30,9 +33,25 @@ export const DEFAULT_SETTINGS = Object.freeze({
   offlinePolicy: 'smart',
   offlineMaxHours: 72,
   offlineToleranceSeconds: 10,
-  warnPercent: 10,
-  failPercent: 15,
+  absence: DEFAULT_RULES, // when a student is warned, and when failed for absence (absence.js)
+  inst: Object.freeze({}), // the university, college and department on the reports
 });
+
+/** What the reports print at the top; everything is optional. */
+const INST_TEXT = { top: 90, university: 90, college: 90, department: 90, stage: 40, year: 30, term: 30, head: 80, registrar: 80 };
+const LOGO_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+export const MAX_LOGO = 120000;
+
+export function sanitizeInst(patch, base) {
+  const out = {};
+  const p = { ...(base || {}), ...(patch || {}) };
+  for (const [k, max] of Object.entries(INST_TEXT)) {
+    const v = cleanText(p[k], max);
+    if (v) out[k] = v;
+  }
+  if (typeof p.logo === 'string' && p.logo.length <= MAX_LOGO && LOGO_RE.test(p.logo)) out.logo = p.logo;
+  return out;
+}
 
 export const PRESENT = new Set(['present', 'late']);
 export const STATUSES = new Set(['present', 'late', 'excused', 'absent', 'pending']);
@@ -50,9 +69,8 @@ export function sanitizeSettings(patch, base) {
   if ('offlinePolicy' in p) s.offlinePolicy = OFFLINE_POLICIES.includes(p.offlinePolicy) ? p.offlinePolicy : 'smart';
   if ('offlineMaxHours' in p) s.offlineMaxHours = toInt(p.offlineMaxHours, 72, 1, 24 * 30);
   if ('offlineToleranceSeconds' in p) s.offlineToleranceSeconds = toInt(p.offlineToleranceSeconds, 10, 5, 600);
-  if ('warnPercent' in p) s.warnPercent = toInt(p.warnPercent, 10, 1, 100);
-  if ('failPercent' in p) s.failPercent = toInt(p.failPercent, 15, 1, 100);
-  if (s.failPercent < s.warnPercent) s.failPercent = s.warnPercent;
+  s.absence = sanitizeRules(p.absence, s.absence);
+  s.inst = sanitizeInst(p.inst, s.inst);
   return s;
 }
 
@@ -162,11 +180,17 @@ export class TeacherData {
       records: {},
       tombs: {},
     };
+    this.deptRules = null; // {notice, first, final, fail, excused} set by the department
     this.touched = new Set();
     this.lastU = 0;
   }
 
   get settings() { return this.d.settings; }
+
+  /** The absence rules of a section: the department's percentages when there are any, and the lectures planned for the section. */
+  rulesOf(section) {
+    return rulesFor(this.settings, this.deptRules, section?.planned);
+  }
 
   now() { return this.clock(); }
 
@@ -220,7 +244,8 @@ export class TeacherData {
     const d = this.d;
     if (key === 'acct') {
       if (!data) return;
-      d.settings = sanitizeSettings(data.settings || {}, { ...DEFAULT_SETTINGS, ...(data.settings || {}) });
+      const saved = data.settings || {};
+      d.settings = sanitizeSettings(saved, { ...DEFAULT_SETTINGS, ...saved, absence: savedRules(saved) });
       d.su = data.su || 0;
       d.profile = { displayName: cleanText(data.profile?.displayName, 80), subject: cleanText(data.profile?.subject, 80) };
       d.pu = data.pu || 0;
@@ -309,6 +334,19 @@ export class TeacherData {
       throw new AppError('EXISTS', `توجد شعبة ${n} في هذا الدوام مسبقاً`);
     }
     sec.name = n;
+    sec.u = this.stamp();
+    this.touch(`sec:${id}`);
+    return sec;
+  }
+
+  /** Name, stage (المرحلة) and the lectures planned for this section; an empty number means the number of the account. */
+  updateSection(id, patch) {
+    if ('name' in patch) this.renameSection(id, patch.name);
+    const sec = this._section(id);
+    if ('stage' in patch) sec.stage = cleanText(patch.stage, 40) || undefined;
+    if ('planned' in patch) sec.planned = toInt(patch.planned, 0, 0, 200) || undefined;
+    if ('grp' in patch) Object.assign(sec, { grp: patch.grp || undefined, grpRev: patch.grp ? toInt(patch.grpRev, 0) : undefined });
+    for (const k of ['stage', 'planned', 'grp', 'grpRev']) if (sec[k] === undefined) delete sec[k];
     sec.u = this.stamp();
     this.touch(`sec:${id}`);
     return sec;
@@ -676,7 +714,7 @@ export class TeacherData {
   /** Per-student counters over the closed sessions of a section. */
   studentStats(sectionId) {
     const sessions = this.sessionsOf(sectionId).filter((s) => s.status === 'closed');
-    const s = this.settings;
+    const rules = this.rulesOf(this.getSection(sectionId));
     const out = {};
     for (const st of this.studentsOf(sectionId)) {
       const c = { present: 0, late: 0, excused: 0, absent: 0, pending: 0, total: 0 };
@@ -687,10 +725,14 @@ export class TeacherData {
         const status = this.getRecord(ses.id, st.id)?.status || 'absent';
         c[status] = (c[status] || 0) + 1;
       }
-      const absentLike = c.absent + c.pending;
+      const j = judge({ held: c.total, absent: c.absent + c.pending, excused: c.excused }, rules);
+      c.missed = c.absent + c.pending; // without an excuse, as far as the teacher has decided
       c.attendancePct = c.total ? Math.round(((c.present + c.late) / c.total) * 100) : null;
-      c.absencePct = c.total ? Math.round((absentLike / c.total) * 1000) / 10 : 0;
-      c.level = !c.total ? 'none' : c.absencePct >= s.failPercent ? 'fail' : c.absencePct >= s.warnPercent ? 'warn' : 'ok';
+      c.absencePct = j.pct;
+      c.allAbsencePct = j.allPct;
+      c.base = j.base;
+      c.left = j.left;
+      c.level = j.level;
       out[st.id] = c;
     }
     return out;
@@ -723,7 +765,8 @@ export class TeacherData {
       sessions: closed.length,
       avgAttendance: n ? Math.round((sum / n) * 100) : null,
       lastSessionAt: sessions[0]?.startedAt || null,
-      warn: levels.warn || 0,
+      levels,
+      warn: (levels.notice || 0) + (levels.first || 0) + (levels.final || 0),
       fail: levels.fail || 0,
       live: sessions.some((s) => s.status === 'open'),
     };
@@ -750,7 +793,8 @@ export class TeacherData {
     const secIds = new Set(sections.map((s) => s.id));
     this.d.sections = sections.map((s, i) => ({
       id: String(s.id), shift: s.shift, name: cleanText(s.name, 30) || SECTION_LETTERS[i % 28], order: toInt(s.order, i), createdAt: toInt(s.createdAt, now),
-      ...(s.codesAt ? { codesAt: toInt(s.codesAt, now) } : {}), u: this.stamp(),
+      ...(s.codesAt ? { codesAt: toInt(s.codesAt, now) } : {}), ...(cleanText(s.stage, 40) ? { stage: cleanText(s.stage, 40) } : {}),
+      ...(toInt(s.planned, 0, 0, 200) ? { planned: toInt(s.planned, 0, 0, 200) } : {}), u: this.stamp(),
     }));
     this.d.students = (data.students || []).filter((s) => s && s.id && secIds.has(s.sectionId) && cleanText(s.name, 120).length >= 2).map((s, i) => ({
       id: String(s.id), sectionId: s.sectionId, name: cleanText(s.name, 120), studentNo: cleanText(s.studentNo, 40), phone: cleanText(s.phone, 30), notes: cleanText(s.notes, 300),
@@ -775,7 +819,7 @@ export class TeacherData {
       }
       this.d.records[s.id] = recs;
     }
-    if (data.settings) this.updateSettings(data.settings);
+    if (data.settings) this.updateSettings({ ...data.settings, absence: savedRules(data.settings) });
     for (const k of this.allKeys()) { keep.add(k); this.touch(k); }
     for (const k of old) if (!keep.has(k)) this.tomb(k);
   }

@@ -31,19 +31,20 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, unquote
 
-VERSION = '2.3.0'
+VERSION = '3.0.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
 USERNAME_RE = re.compile(r'^[a-z0-9_.\-\u0621-\u064a\u0660-\u0669]{3,32}$')
 CODE_RE = re.compile(r'^[A-Za-z0-9]{8}$')
 SID_RE = re.compile(r'^[A-Za-z0-9]{6,16}$')
 DEVICE_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 KEY_RE = re.compile(r'^(acct|(sec|stu|ses):[A-Za-z0-9_-]{4,40})$')
+LIST_RE = re.compile(r'^grp:[A-Za-z0-9_-]{4,40}$')
 TOKEN_RE = re.compile(r'^[0-9a-f]{64}$')
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 KEY_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 PBKDF2_ROUNDS = 200_000
-PUBLIC_FUNCS = {'time', 'submit', 'result', 'student_login', 'student_logout', 'student_state'}
+PUBLIC_FUNCS = {'time', 'submit', 'result', 'student_login', 'student_logout', 'student_state', 'student_report'}
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -194,6 +195,12 @@ class Store:
           since integer not null, closed_at integer, next_phone text, next_at integer, free_at integer,
           primary key (account_id, ex, code));
         create index if not exists seats_phone on seats(phone);
+        create table if not exists depts (id text primary key, code text unique not null, info text not null, created_at integer not null, updated_at integer not null);
+        create table if not exists members (account_id text primary key, dept_id text not null, role text not null, joined_at integer not null);
+        create index if not exists members_dept on members(dept_id);
+        create table if not exists lists (
+          dept_id text not null, key text not null, data text not null, rev integer not null, deleted integer not null default 0,
+          updated_at integer, primary key (dept_id, key));
         create table if not exists meta (k text primary key, v text);
         ''')
         t = now_ms()
@@ -282,7 +289,7 @@ class Api:
 
     # -- public
     def fn_time(self, p, ctx):
-        return {'now': now_ms(), 'app': 'hadir', 'schema': 3}
+        return {'now': now_ms(), 'app': 'hadir', 'schema': 4}
 
     def fn_register(self, p, ctx):
         user = str(p.get('p_username') or '').strip().lower()
@@ -395,7 +402,12 @@ class Api:
         a = self.get_account(acc)
         if not check_secret(p.get('p_password') or '', a['pw']):
             raise ApiError('BAD_PASSWORD')
-        for table in ('logins', 'docs', 'scans', 'seats'):
+        if self.only_head(acc):
+            dept = self.member(acc)['dept_id']
+            if self.s.one("select 1 from members where dept_id = ? and account_id <> ? and role <> 'pending'", (dept, acc)):
+                raise ApiError('LAST_HEAD')  # the department would have nobody to run it
+            self.drop_dept(dept)
+        for table in ('logins', 'docs', 'scans', 'seats', 'members'):
             self.s.run('delete from %s where account_id = ?' % table, (acc,))
         self.s.run('delete from accounts where id = ?', (acc,))
         return {'ok': True}
@@ -624,6 +636,221 @@ class Api:
         phone = self.phone_id(p)
         self.s.run('update seats set closed_at = ?, next_phone = null, next_at = null where phone = ? and closed_at is null', (now_ms(), phone))
         return dict(self.phone_state(phone), now=now_ms())
+
+    def rules(self, account_id):
+        """The absence rules in the settings of a teacher, in the form of version 3 or the two percentages before it."""
+        r = self.s.one("select data from docs where account_id = ? and key = 'acct' and deleted = 0", (account_id,))
+        settings = (json.loads(r['data']).get('settings') if r else None) or {}
+        return {k: settings[k] for k in ('absence', 'warnPercent', 'failPercent') if settings.get(k) is not None}
+
+    def fn_student_report(self, p, ctx):
+        """The attendance of the student who is signed in on the phone, in every subject (hadir_student_report in hadir.sql)."""
+        phone = self.phone_id(p)
+        state = self.phone_state(phone)
+        if not state['ok']:
+            return dict(state, now=now_ms())
+        if not self.limits.hit('report:' + phone, 60, 600000):
+            raise ApiError('RATE')
+        items = []
+        for seat in self.s.all('select * from seats where phone = ? and closed_at is null order by since, account_id limit 40', (phone,)):
+            acc = seat['account_id']
+            a, m, by_section = self.get_account(acc), self.member(acc), {}
+            dept = json.loads(self.s.one('select info from depts where id = ?', (m['dept_id'],))['info']).get('rules') if m and m['role'] != 'pending' else None
+            for r in self.s.all("select data from docs where account_id = ? and key like 'ses:%' and deleted = 0", (acc,)):
+                ses = json.loads(r['data'])
+                if ses.get('status') == 'closed':
+                    by_section.setdefault(ses.get('sectionId'), []).append(ses)
+            for r in self.s.all("select data from docs where account_id = ? and key like 'stu:%' and deleted = 0", (acc,)):
+                st = json.loads(r['data'])
+                if exam_key(st.get('studentNo')) != seat['ex'] or exam_key(st.get('code')) != seat['code']:
+                    continue
+                row = self.s.one('select data from docs where account_id = ? and key = ? and deleted = 0', (acc, 'sec:%s' % st.get('sectionId')))
+                if not row:
+                    continue
+                sec = json.loads(row['data'])
+                # a student added after a lecture is not counted absent for it
+                marks = [{'at': ses['startedAt'], 'status': ((ses.get('records') or {}).get(st.get('id')) or {}).get('status') or 'absent'}
+                         for ses in by_section.get(st.get('sectionId'), []) if (st.get('createdAt') or 0) <= (ses.get('endedAt') or ses['startedAt'])]
+                marks.sort(key=lambda x: -x['at'])
+                item = {k: sum(1 for x in marks if x['status'] == k) for k in ('present', 'late', 'excused', 'pending', 'absent')}
+                item.update(held=len(marks), last=marks[:40], id=st.get('id'), subject=a['subject'], teacher=a['display_name'], section=sec.get('name'),
+                            shift=sec.get('shift'), stage=sec.get('stage'), settings=self.rules(acc), dept=dept, planned=sec.get('planned'))
+                items.append(item)
+        return dict(state, items=items, now=now_ms())
+
+    # -- departments (the same rules as "departments" in supabase/hadir.sql)
+    def member(self, account_id):
+        return self.s.one('select * from members where account_id = ?', (account_id,))
+
+    def only_head(self, account_id):
+        m = self.member(account_id)
+        return bool(m and m['role'] == 'head'
+                    and not self.s.one("select 1 from members where dept_id = ? and role = 'head' and account_id <> ?", (m['dept_id'], account_id)))
+
+    def headed(self, account_id):
+        m = self.member(account_id)
+        if not m or m['role'] != 'head':
+            raise ApiError('NOT_HEAD')
+        return m['dept_id']
+
+    def drop_dept(self, dept_id):
+        for table, col in (('lists', 'dept_id'), ('members', 'dept_id'), ('depts', 'id')):
+            self.s.run('delete from %s where %s = ?' % (table, col), (dept_id,))
+
+    def dept_code(self):
+        while True:
+            c = rand(8, KEY_CHARS)
+            if not self.s.one('select 1 from depts where code = ?', (c,)):
+                return c
+
+    def check_dept(self, info):
+        text = json.dumps(info, ensure_ascii=False, separators=(',', ':')) if isinstance(info, dict) else ''
+        if not text or len(text.encode('utf-8')) > 200000 or not 2 <= len(str(info.get('department') or '').strip()) <= 90:
+            raise ApiError('BAD_DEPT')
+        return text
+
+    def dept_json(self, account_id, have=None):
+        """The department as a member sees it; "info" is left out for a page that already has the one of that time."""
+        me = self.member(account_id)
+        if not me:
+            return None
+        d = self.s.one('select * from depts where id = ?', (me['dept_id'],))
+        info = json.loads(d['info'])
+        out = {'id': d['id'], 'role': me['role'], 'joinedAt': me['joined_at']}
+        if me['role'] == 'pending':
+            return dict(out, info={k: info[k] for k in ('department', 'college') if info.get(k) is not None})
+        rows = self.s.all('select m.*, a.display_name, a.subject, a.username from members m join accounts a on a.id = m.account_id where m.dept_id = ? order by m.joined_at, m.rowid', (d['id'],))
+        out.update(at=d['updated_at'], lists=self.s.one('select coalesce(max(rev), 0) n from lists where dept_id = ?', (d['id'],))['n'],
+                   heads=[r['display_name'] for r in rows if r['role'] == 'head'])
+        if have != d['updated_at']:
+            out['info'] = info
+        if me['role'] == 'head':
+            out.update(code=d['code'], members=[{'id': r['account_id'], 'name': r['display_name'], 'subject': r['subject'], 'username': r['username'],
+                                                 'role': r['role'], 'joinedAt': r['joined_at']} for r in rows])
+        return out
+
+    def fn_dept(self, p, ctx):
+        return {'dept': self.dept_json(self.auth(p.get('p_token')), p.get('p_at')), 'now': now_ms()}
+
+    def fn_dept_create(self, p, ctx):
+        acc = self.auth(p.get('p_token'))
+        text = self.check_dept(p.get('p_info'))
+        if self.member(acc):
+            raise ApiError('IN_DEPT')
+        if not self.limits.hit('dept:' + acc, 10, 86400000):
+            raise ApiError('RATE')
+        dept, t = str(uuid.uuid4()), now_ms()
+        self.s.run('insert into depts (id, code, info, created_at, updated_at) values (?,?,?,?,?)', (dept, self.dept_code(), text, t, t))
+        self.s.run("insert into members (account_id, dept_id, role, joined_at) values (?,?,'head',?)", (acc, dept, t))
+        return {'dept': self.dept_json(acc), 'now': now_ms()}
+
+    def fn_dept_join(self, p, ctx):
+        acc = self.auth(p.get('p_token'))
+        if not self.limits.hit('join:' + acc, 10, 600000):
+            raise ApiError('RATE')
+        if self.member(acc):
+            raise ApiError('IN_DEPT')
+        d = self.s.one('select id from depts where code = ?', (norm_key(p.get('p_code')),))
+        if not d:
+            raise ApiError('BAD_JOIN')
+        if self.s.one('select count(*) n from members where dept_id = ?', (d['id'],))['n'] >= 400:
+            raise ApiError('FULL')
+        self.s.run("insert into members (account_id, dept_id, role, joined_at) values (?,?,'pending',?)", (acc, d['id'], now_ms()))
+        return {'dept': self.dept_json(acc), 'now': now_ms()}
+
+    def fn_dept_save(self, p, ctx):
+        acc = self.auth(p.get('p_token'))
+        dept = self.headed(acc)
+        self.s.run('update depts set info = ?, updated_at = max(updated_at + 1, ?) where id = ?', (self.check_dept(p.get('p_info')), now_ms(), dept))
+        return {'dept': self.dept_json(acc), 'now': now_ms()}
+
+    def fn_dept_code(self, p, ctx):
+        acc = self.auth(p.get('p_token'))
+        self.s.run('update depts set code = ? where id = ?', (self.dept_code(), self.headed(acc)))
+        return {'dept': self.dept_json(acc), 'now': now_ms()}
+
+    def fn_dept_member(self, p, ctx):
+        """Accept (teacher), promote (head) or remove (none) a member; everybody can remove themselves."""
+        acc, who, role = self.auth(p.get('p_token')), p.get('p_account'), p.get('p_role')
+        if role not in ('head', 'teacher', 'none') or not isinstance(who, str):
+            raise ApiError('BAD_INPUT')
+        m, me = self.member(who), self.member(acc)
+        if not m:
+            raise ApiError('NOT_FOUND')
+        if not (me and me['role'] == 'head' and me['dept_id'] == m['dept_id']) and not (acc == who and role == 'none'):
+            raise ApiError('NOT_HEAD')
+        if role != 'head' and self.only_head(who):
+            raise ApiError('LAST_HEAD')
+        if role == 'none':
+            self.s.run('delete from members where account_id = ?', (who,))
+        else:
+            self.s.run('update members set role = ? where account_id = ?', (role, who))
+        return {'dept': self.dept_json(acc), 'now': now_ms()}
+
+    def fn_dept_delete(self, p, ctx):
+        acc = self.auth(p.get('p_token'))
+        dept = self.headed(acc)
+        if not check_secret(p.get('p_password') or '', self.get_account(acc)['pw']):
+            raise ApiError('BAD_PASSWORD')
+        self.drop_dept(dept)
+        return {'ok': True}
+
+    def fn_dept_pull(self, p, ctx):
+        """What a head reads of the accepted teachers; the secret of the QR codes, the students' codes and the phones' ids stay with the teacher."""
+        acc = self.auth(p.get('p_token'))
+        dept = self.headed(acc)
+        since = p.get('p_since') or {}
+        if not isinstance(since, dict):
+            raise ApiError('BAD_INPUT')
+        docs = []
+        for m in self.s.all("select account_id from members where dept_id = ? and role <> 'pending' order by account_id", (dept,)):
+            who, room = m['account_id'], 500 - len(docs)
+            if room <= 0:
+                break
+            rev = since.get(who)
+            rev = rev if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0 else 0
+            for r in self.s.all('select key, data, rev, deleted from docs where account_id = ? and rev > ? order by rev limit ?', (who, rev, room)):
+                d = json.loads(r['data'])
+                if not r['deleted']:
+                    if r['key'].startswith('ses:'):
+                        records = d.get('records') if isinstance(d.get('records'), dict) else {}
+                        d = {k: v for k, v in d.items() if k != 'secret'}
+                        d['records'] = {k: {'status': v.get('status') if isinstance(v, dict) else None} for k, v in records.items()}
+                    elif r['key'].startswith('stu:'):
+                        d = {k: v for k, v in d.items() if k not in ('code', 'cu', 'notes')}
+                    elif r['key'] == 'acct':
+                        d = {'profile': d.get('profile'), 'settings': self.rules(who)}
+                docs.append({'acc': who, 'key': r['key'], 'rev': r['rev'], 'deleted': bool(r['deleted']), 'data': d})
+        out = {'docs': docs, 'more': len(docs) >= 500, 'now': now_ms()}
+        if not out['more']:
+            out['dept'] = self.dept_json(acc, p.get('p_at'))
+        return out
+
+    def fn_dept_lists(self, p, ctx):
+        m = self.member(self.auth(p.get('p_token')))
+        if not m or m['role'] == 'pending':
+            raise ApiError('NO_DEPT')
+        rows = self.s.all('select key, data, rev, deleted from lists where dept_id = ? and rev > ? order by rev limit 200', (m['dept_id'], int(p.get('p_since') or 0)))
+        docs = [{'key': r['key'], 'data': json.loads(r['data']), 'rev': r['rev'], 'deleted': bool(r['deleted'])} for r in rows]
+        return {'docs': docs, 'more': len(docs) >= 200, 'now': now_ms()}
+
+    def fn_dept_list_save(self, p, ctx):
+        dept = self.headed(self.auth(p.get('p_token')))
+        docs = p.get('p_docs')
+        if not isinstance(docs, list) or len(docs) > 50:
+            raise ApiError('BAD_INPUT')
+        rows = []
+        for d in docs:
+            key, data = (d.get('key'), d.get('data')) if isinstance(d, dict) else (None, None)
+            text = json.dumps(data, ensure_ascii=False, separators=(',', ':')) if isinstance(data, dict) else ''
+            if not isinstance(key, str) or not LIST_RE.match(key) or not text or len(text.encode('utf-8')) > 262144:
+                raise ApiError('BAD_INPUT')
+            rows.append((key, text, 1 if d.get('deleted') else 0))
+        for key, text, deleted in rows:
+            self.s.run('insert into lists (dept_id, key, data, rev, deleted, updated_at) values (?,?,?,?,?,?) on conflict(dept_id, key) do update set '
+                       'data = excluded.data, rev = excluded.rev, deleted = excluded.deleted, updated_at = excluded.updated_at',
+                       (dept, key, text, self.s.next_rev(), deleted, now_ms()))
+        return {'n': len(rows), 'lists': self.s.one('select coalesce(max(rev), 0) n from lists where dept_id = ?', (dept,))['n'], 'now': now_ms()}
 
     def call(self, name, params, ctx):
         fn = getattr(self, 'fn_' + name, None) if re.match(r'^[a-z_]{2,30}$', name or '') else None
