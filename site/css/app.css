@@ -595,7 +595,8 @@ i.lv-ok { background: #0b7d73; }
 @keyframes flash { 0% { background: #bff0cf; } 100% { background: transparent; } }
 .pending-box { border: 1px solid #c3c9f6; background: #f0f1fe; border-radius: 12px; padding: 10px 14px; }
 .pending-box h3, .pending-box h4 { color: #3730a3; font-size: 14.5px; font-weight: 800; display: flex; gap: 7px; align-items: center; }
-.pending-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid #d5d9fa; }
+.pending-row { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px solid #d5d9fa; }
+.pending-row .grow { line-height: 1.55; }
 .pending-row:first-of-type { margin-top: 6px; }
 .big-counter { display: flex; align-items: baseline; gap: 10px; justify-content: center; margin-top: 14px; line-height: 1.1; }
 .big-counter b { font-size: 64px; font-weight: 800; color: var(--primary); }

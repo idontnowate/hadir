@@ -310,8 +310,7 @@ export const SessionView = {
     <section class="pending-box" v-if="pending.length" style="margin-bottom:14px">
       <h3><ic name="hourglass"/> تسجيلات تحتاج موافقتك ({{ pending.length }})</h3>
       <div class="pending-row" v-for="s in pending" :key="s.id">
-        <b class="grow">{{ s.name }}</b>
-        <span class="muted small">{{ s.record.reason }} · {{ F.timeSec(s.record.at) }}</span>
+        <div class="grow"><b>{{ s.name }}</b><div class="muted small">{{ s.record.reason }} · {{ F.timeSec(s.record.at) }}</div></div>
         <button class="btn ok sm" @click="review(s, true)"><ic name="check"/> قبول</button>
         <button class="btn sm danger-ghost" @click="review(s, false)"><ic name="x"/> رفض</button>
       </div>

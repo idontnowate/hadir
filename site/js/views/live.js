@@ -138,7 +138,7 @@ export const LiveView = {
           <div class="row" style="gap:8px"><h3 class="grow"><ic name="hourglass"/> تسجيلات تحتاج موافقتك ({{ pending.length }})</h3><button class="btn ok sm" v-if="pending.length > 1" @click="approveAll"><ic name="check"/> قبول الكل</button></div>
           <p class="muted small" v-if="sameIp >= 3">عدة هواتف ظهرت بعنوان شبكة واحد: غالباً راوتر القاعة يخفي عناوين الهواتف. إذا تكرر ذلك أوقف خيار «طالب واحد لكل جهاز في شبكة القاعة» من الإعدادات.</p>
           <div class="pending-row" v-for="s in pending" :key="s.id">
-            <b class="grow">{{ s.name }}</b><span class="muted small">{{ s.record.reason }}</span>
+            <div class="grow"><b>{{ s.name }}</b><div class="muted small">{{ s.record.reason }}</div></div>
             <button class="btn ok sm icon" title="قبول" :aria-label="'قبول ' + s.name" @click="review(s, true)"><ic name="check"/></button>
             <button class="btn sm icon danger-ghost" title="رفض" :aria-label="'رفض ' + s.name" @click="review(s, false)"><ic name="x"/></button>
           </div>
