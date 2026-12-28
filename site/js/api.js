@@ -10,6 +10,8 @@ import { AppError, sectionLabel, toInt, randomId, fileSafe, today, sleep, cleanT
 import { Remote, ERRORS, isOffline } from './remote.js';
 import { Syncer } from './sync.js';
 import { Department } from './dept.js';
+import { inMemory } from './idb.js';
+import { sessionId as demoSessionId } from './demo-data.js';
 import { lectureRows, byWeek, mergeOfficial, listDiff, splitBySection } from './core/dept.js';
 import { qrSvg } from './qr.js';
 import * as xlsx from './xlsx.js';
@@ -18,15 +20,23 @@ const CFG = self.HADIR_CONFIG || {};
 const MODE = CFG.local ? 'local' : 'cloud';
 const VERSION = '3.0.0';
 const SCHEMA = 4; // the version of hadir.sql (and server.py) this page needs, as told by the function `time`
-const cloud = CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
-const local = MODE === 'local' ? new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
+/** The demonstration: an invented department, with a server inside the page (demo.js). Nothing is sent, and this device keeps nothing. */
+const DEMO = /[?&]demo(?=[&=]|$)/.test(location.search);
+const demoServer = () => import('./demo.js');
+const demo = DEMO ? { id: MODE, kind: 'demo', online: true, rpc: async (fn, p) => (await demoServer()).rpc(fn, p) } : null;
+if (DEMO) inMemory();
+const cloud = demo ? (MODE === 'cloud' ? demo : null) : CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
+const local = MODE === 'local' ? demo || new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
 const primary = MODE === 'local' ? local : cloud;
 
 const LS = { session: 'hadir.session', offset: 'hadir.offset', host: 'hadir.host', last: 'hadir.lastUser' };
+const box = new Map(); // instead of localStorage in the demonstration
 function lsGet(k, d = null) {
+  if (DEMO) return box.has(k) ? box.get(k) : d;
   try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; }
 }
 function lsSet(k, v) {
+  if (DEMO) return void box.set(k, v);
   try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ }
 }
 
@@ -52,7 +62,7 @@ let pendingRestore = null;
 let schema = null; // of the server; null: not asked yet
 let ready = false; // the teacher's data is on this device
 const listeners = new Map();
-const channel = 'BroadcastChannel' in self ? new BroadcastChannel('hadir-projector') : null;
+const channel = 'BroadcastChannel' in self ? new BroadcastChannel(DEMO ? 'hadir-projector-demo' : 'hadir-projector') : null;
 
 function emit(event, data) {
   for (const cb of listeners.get(event) || []) {
@@ -322,7 +332,7 @@ function openProjector() {
     projectorWin.focus();
     return;
   }
-  projectorWin = window.open('projector.html', 'hadir-projector', 'popup=yes,width=1200,height=800');
+  projectorWin = window.open(DEMO ? 'projector.html?demo' : 'projector.html', DEMO ? 'hadir-projector-demo' : 'hadir-projector', 'popup=yes,width=1200,height=800');
   if (!projectorWin) throw new AppError('POPUP', 'المتصفح منع فتح شاشة العرض. اسمح بالنوافذ المنبثقة لهذا الموقع ثم حاول مرة أخرى');
   clearInterval(projectorWatch);
   projectorWatch = setInterval(() => {
@@ -676,6 +686,11 @@ const METHODS = {
   },
   'app:bootstrap': async () => {
     if (!primary) return { account: null, setup: 'NOT_CONFIGURED', mode: MODE };
+    if (DEMO && !session) {
+      const m = await demoServer();
+      m.watch(window.hadir);
+      lsSet(LS.session, { account: m.account, tokens: { [demo.id]: 'demo' } });
+    }
     const s = lsGet(LS.session);
     if (!s || !s.account || !s.tokens || !s.tokens[primary.id]) return { account: null, mode: MODE };
     if (!td || !session || session.account.id !== s.account.id) {
@@ -839,7 +854,8 @@ const METHODS = {
   // ---- live attendance
   'live:get': () => liveView(),
   'live:start': (p) => {
-    const ses = td.startSession(p.sectionId, randomId(10), clock());
+    const now = clock();
+    const ses = td.startSession(p.sectionId, DEMO ? demoSessionId(now, td.settings.rotateSeconds) : randomId(10), now);
     syncer.commit();
     lastQr = null;
     startTicker();
@@ -1166,5 +1182,9 @@ window.hadir = {
   },
   mode: MODE,
   version: VERSION,
+  demo: DEMO ? {
+    restart() { location.replace(`${location.pathname}?demo`); },
+    exit() { location.href = location.pathname; },
+  } : null,
 };
 export { MODE, VERSION };

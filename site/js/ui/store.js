@@ -104,6 +104,7 @@ export const S = reactive({
   here: null, // what the page on the screen says about itself: { title, up: { label, id } }
   print: null,
   demo: !!api.demo,
+  tour: {}, // the steps of the demonstration already taken
 });
 
 let toastId = 0;
@@ -287,6 +288,7 @@ export function debounce(fn, ms) {
 
 // ---------------------------------------------------------------- connection state (sidebar pill, settings, help)
 export function syncSummary(sv) {
+  if (S.demo) return { cls: '', text: 'وضع التجربة · بلا خادم' };
   if (!sv) return { cls: 'warn', text: 'جارٍ الاتصال...' };
   if (sv.mode === 'local') {
     if (!sv.running) return { cls: 'off', text: 'الخادم المحلي لا يستجيب' };

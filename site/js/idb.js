@@ -1,4 +1,8 @@
 /* تخزين محلي في المتصفح (IndexedDB): يبقى العمل ممكناً بدون إنترنت. */
+let memory = false;
+/** The demonstration (?demo): nothing of it stays on the device. */
+export function inMemory() { memory = true; }
+
 function req(r) {
   return new Promise((resolve, reject) => {
     r.onsuccess = () => resolve(r.result);
@@ -7,6 +11,7 @@ function req(r) {
 }
 
 export function openDb(name, stores) {
+  if (memory) return Promise.resolve({ close() {}, stores: Object.fromEntries(Object.entries(stores).map(([store, keyPath]) => [store, { keyPath, rows: new Map() }])) });
   return new Promise((resolve, reject) => {
     const r = indexedDB.open(name, 1);
     r.onupgradeneeded = () => {
@@ -21,15 +26,18 @@ export function openDb(name, stores) {
 }
 
 export async function getAll(db, store) {
+  if (memory) return [...db.stores[store].rows.values()];
   return req(db.transaction(store).objectStore(store).getAll());
 }
 
 export async function get(db, store, key) {
+  if (memory) return db.stores[store].rows.get(key);
   return req(db.transaction(store).objectStore(store).get(key));
 }
 
 export function putMany(db, store, values) {
-  if (!values.length) return Promise.resolve();
+  if (memory) for (const v of values) db.stores[store].rows.set(v[db.stores[store].keyPath], v);
+  if (!values.length || memory) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(store, 'readwrite');
     const os = tx.objectStore(store);
@@ -41,7 +49,8 @@ export function putMany(db, store, values) {
 }
 
 export function delMany(db, store, keys) {
-  if (!keys.length) return Promise.resolve();
+  if (memory) for (const k of keys) db.stores[store].rows.delete(k);
+  if (!keys.length || memory) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(store, 'readwrite');
     for (const k of keys) tx.objectStore(store).delete(k);
@@ -51,6 +60,7 @@ export function delMany(db, store, keys) {
 }
 
 export function deleteDb(name) {
+  if (memory) return Promise.resolve();
   return new Promise((resolve) => {
     const r = indexedDB.deleteDatabase(name);
     r.onsuccess = r.onerror = r.onblocked = () => resolve();

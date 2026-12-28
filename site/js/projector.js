@@ -5,7 +5,8 @@
   var qr = null;
   var qrAt = 0;
   var lastSvg = '';
-  var channel = 'BroadcastChannel' in window ? new BroadcastChannel('hadir-projector') : null;
+  var DEMO = location.search === '?demo';
+  var channel = 'BroadcastChannel' in window ? new BroadcastChannel(DEMO ? 'hadir-projector-demo' : 'hadir-projector') : null;
 
   function cover(html) {
     $('cover').innerHTML = html;

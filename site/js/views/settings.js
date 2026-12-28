@@ -52,7 +52,7 @@ export const SettingsView = {
     },
     syncRows() {
       const sv = S.server;
-      if (!sv || !sv.sync) return [];
+      if (!sv || !sv.sync || S.demo) return [];
       const NAMES = { cloud: 'الموقع (الإنترنت)', local: 'الخادم المحلي' };
       return Object.entries(sv.sync).map(([id, r]) => {
         let state = 'جارٍ الاتصال...';

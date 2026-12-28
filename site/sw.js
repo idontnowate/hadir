@@ -4,7 +4,7 @@ const CACHE = `hadir-teacher-${self.HADIR_BUILD}`;
 const ASSETS = [
   './', 'index.html', 'projector.html', 'manifest.webmanifest', 'config.js',
   'css/app.css',
-  'js/app.js', 'js/api.js', 'js/dept.js', 'js/icons.js', 'js/pwa.js', 'js/projector.js', 'js/qr.js', 'js/remote.js', 'js/sync.js', 'js/idb.js', 'js/xlsx.js',
+  'js/app.js', 'js/api.js', 'js/demo.js', 'js/demo-data.js', 'js/dept.js', 'js/icons.js', 'js/pwa.js', 'js/projector.js', 'js/qr.js', 'js/remote.js', 'js/sync.js', 'js/idb.js', 'js/xlsx.js',
   'js/ui/store.js', 'js/ui/parts.js', 'js/ui/print.js',
   'js/views/auth.js', 'js/views/shell.js', 'js/views/home.js', 'js/views/section.js', 'js/views/students.js', 'js/views/codes.js', 'js/views/live.js',
   'js/views/reports.js', 'js/views/dept.js', 'js/views/forms.js', 'js/views/settings.js', 'js/views/help.js',

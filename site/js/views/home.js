@@ -17,6 +17,18 @@ export const HomeView = {
       ].filter((g) => g.list.length);
     },
     rules() { return rulesText(rulesFor(S.settings, S.dept.info && S.dept.info.rules)); },
+    /** What to look at in the demonstration. */
+    tour() {
+      const first = S.sections[0];
+      if (!S.demo || S.tour.closed || !first) return null;
+      return [
+        { id: 'take', title: 'خذ حضور محاضرة', text: 'يتغيّر الرمز كل ثانيتين ويسجّل الطلبة واحداً بعد آخر. امسحه بهاتفك أيضاً: سيخبرك كم كان عمره.', act: 'أخذ الحضور', run: () => startLive(first.id) },
+        { id: 'register', title: 'افتح سجل الشعبة', text: 'كل محاضرة وكل طالب في جدول واحد، ونسبة الغياب محسوبة بقواعد القسم.', act: 'السجل', run: () => go('section', { id: first.id, tab: 'matrix' }) },
+        { id: 'print', title: 'اطبع التنبيهات والإنذارات', text: 'وثائق جاهزة للتوقيع برأس القسم وشعاره.', act: 'التقارير', run: () => go('reports', { kind: 'letters' }) },
+        { id: 'dept', title: 'انظر إلى القسم كله', text: 'كل المواد والأساتذة، والطالب الواحد عبر مواده، والقوائم الرسمية.', act: 'القسم', run: () => go('dept') },
+        { id: 'student', title: 'جرّب صفحة الطالب', text: 'ما يراه الطالب في هاتفه: المسح، وغيابه في كل مادة.', act: 'صفحة الطالب', run: () => window.open('s/?demo', '_blank') },
+      ];
+    },
     /** The first steps of a new account, until the first lecture. */
     steps() {
       if (!this.term || this.term.sessions || !S.sections.length) return null;
@@ -52,6 +64,7 @@ export const HomeView = {
       refreshSections();
     },
     take(sec) { startLive(sec.id); },
+    step(s) { S.tour[s.id] = true; s.run(); },
   },
   template: `
   <div>
@@ -70,6 +83,17 @@ export const HomeView = {
       <button class="btn sm primary" @click="handing = due.map((s) => s.id)">تسليم الرموز</button>
     </div>
     <codes-modal v-if="handingOut.length" :sections="handingOut" @done="handing = []"/>
+
+    <section class="card" v-if="tour" style="margin-bottom:18px">
+      <div class="card-head"><ic name="play"/><h2 class="grow">جولة في خمس خطوات</h2><button class="btn icon ghost sm" aria-label="إخفاء الجولة" @click="S.tour.closed = true"><ic name="x"/></button></div>
+      <ol class="todo tour">
+        <li v-for="(s, i) in tour" :key="s.id" :class="{ done: S.tour[s.id] }">
+          <span class="todo-n"><ic v-if="S.tour[s.id]" name="check"/><template v-else>{{ i + 1 }}</template></span>
+          <div class="grow"><b>{{ s.title }}</b><p class="muted small">{{ s.text }}</p></div>
+          <button class="btn sm" :class="{ primary: tour.findIndex((x) => !S.tour[x.id]) === i }" @click="step(s)">{{ s.act }}</button>
+        </li>
+      </ol>
+    </section>
 
     <section class="card" v-if="steps" style="margin-bottom:18px">
       <div class="card-head"><ic name="tasks"/><h2>ثلاث خطوات قبل أول محاضرة</h2></div>

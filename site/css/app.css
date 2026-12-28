@@ -244,8 +244,8 @@ textarea.input { height: auto; min-height: 160px; padding: 11px 13px; line-heigh
 .content { flex: 1; overflow-y: auto; padding: 16px 28px 44px; }
 .content-inner { max-width: 1240px; margin: 0 auto; }
 .demo-bar { height: 44px; display: flex; align-items: center; justify-content: center; gap: 14px; background: #fbbf24; color: #2b1a02; font-weight: 700; font-size: 14px; padding: 0 16px; white-space: nowrap; }
-.demo-bar button { border: 1px solid #2b1a02; border-radius: 8px; background: transparent; color: inherit; font-weight: 800; font-size: 13px; padding: 3px 12px; cursor: pointer; }
-.demo-bar button:hover { background: #2b1a02; color: #fff; }
+.demo-bar :is(button, a) { border: 1px solid #2b1a02; border-radius: 8px; background: transparent; color: inherit; font-weight: 800; font-size: 13px; line-height: 1.6; padding: 3px 12px; cursor: pointer; text-decoration: none; }
+.demo-bar :is(button, a):hover { background: #2b1a02; color: #fff; }
 
 .banner {
   display: flex; align-items: center; gap: 12px; padding: 11px 16px; border-radius: 12px; margin-bottom: 14px;

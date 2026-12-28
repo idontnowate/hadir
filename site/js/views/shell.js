@@ -35,6 +35,7 @@ export const Shell = {
   methods: {
     isActive(name, id) { return S.route.name === name && (!id || S.route.params.id === id); },
     async logout() {
+      if (S.demo) return api.demo.exit();
       if (S.live && !(await ask({ title: 'تسجيل الخروج', message: 'يوجد أخذ حضور جارٍ، سيتم إنهاؤه وحفظه. متابعة؟', okText: 'خروج' }))) return;
       await call('auth:logout');
       leave();
@@ -43,8 +44,8 @@ export const Shell = {
   },
   template: `
   <a class="skip" href="#main" @click.prevent="$refs.main.focus()">الانتقال إلى المحتوى</a>
-  <div class="demo-bar" v-if="S.demo" role="note"><span>وضع التجربة<span class="long">: أسماء خيالية محفوظة على هذا الجهاز فقط، ولا يُرسل شيء إلى الإنترنت</span></span>
-    <button @click="demo('restart')">البدء من جديد</button><button @click="demo('exit')">الخروج من التجربة</button></div>
+  <aside class="demo-bar" v-if="S.demo" aria-label="وضع التجربة"><span>وضع التجربة<span class="long">: أسماء خيالية، ولا يُرسل شيء إلى الإنترنت</span></span>
+    <a href="s/?demo" target="_blank" rel="opener">صفحة الطالب</a><button @click="demo('restart')">من جديد</button><button @click="demo('exit')">خروج</button></aside>
   <div class="shell" :class="{ demo: S.demo }">
     <aside class="sidebar" :class="{ open: S.menu }" aria-label="القائمة">
       <div class="brand"><img src="assets/logo.svg" alt=""><div><b>حاضر</b><small>نظام تسجيل الحضور</small></div></div>
@@ -68,7 +69,7 @@ export const Shell = {
       </nav>
       <div class="sidebar-foot">
         <button class="nav-item sync" :class="serverState.cls" @click="go('settings', { tab: 'network' })"><span class="led"></span><span class="grow">{{ serverState.text }}</span></button>
-        <button class="nav-item" @click="logout"><ic name="logout"/> تسجيل الخروج</button>
+        <button class="nav-item" @click="logout"><ic name="logout"/> {{ S.demo ? 'الخروج من التجربة' : 'تسجيل الخروج' }}</button>
       </div>
     </aside>
     <div class="drawer-backdrop" v-if="S.menu" @click="S.menu = false"></div>

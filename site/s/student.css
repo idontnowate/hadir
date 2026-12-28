@@ -131,6 +131,9 @@ h1, h2 { line-height: 1.4; }
 
 /* ---------------------------------------------------------------- sign in */
 #view-login { min-height: 100vh; }
+.demo-bar { background: #fbbf24; color: #2b1a02; font-weight: 700; font-size: 13.5px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: calc(var(--sat) + 7px) calc(var(--sar) + var(--side)) 7px calc(var(--sal) + var(--side)); }
+.demo-bar[hidden] { display: none; }
+.demo-bar a { color: inherit; border: 1px solid #2b1a02; border-radius: 8px; padding: 2px 12px; text-decoration: none; font-weight: 800; }
 .login-hero { background: var(--ink); color: #fff; display: flex; align-items: center; gap: 14px; padding: calc(var(--sat) + 26px) calc(var(--sar) + var(--side)) 26px calc(var(--sal) + var(--side)); }
 .login-logo { width: 58px; height: 58px; border-radius: 15px; }
 .login-hero h1 { font-family: var(--display); font-size: 33px; font-weight: 700; line-height: 1.15; }

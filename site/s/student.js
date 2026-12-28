@@ -17,6 +17,7 @@
   var LOCAL = !!(CFG && CFG.local);
   // the camera works inside the page only on https (or localhost); otherwise the phone's camera app opens the link
   var A = self.HadirAbsence; // the rules of absence, the same file as on the teacher's page
+  var DEMO = /[?&]demo(?=[&=]|$)/.test(location.search); // an invented student: nothing is sent or saved (demo.js)
   var CAN_SCAN = !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   var LOCALE = 'ar-IQ-u-nu-latn';
   var fmtTime = new Intl.DateTimeFormat(LOCALE, { hour: 'numeric', minute: '2-digit' });
@@ -254,6 +255,7 @@
   /** Keep the account in memory, with a second copy: a phone short of space may drop the database, not this. */
   function useAccount(a) {
     account = a || null;
+    if (DEMO) return;
     try { localStorage.setItem('hadir.student', JSON.stringify({ phone: phone, account: account })); } catch (e) { /* private mode */ }
   }
 
@@ -510,7 +512,7 @@
 
   // ------------------------------------------------------------------ install (add to home screen)
 
-  function flag(k) { try { return !!localStorage.getItem(k); } catch (e) { return false; } }
+  function flag(k) { if (DEMO) return true; try { return !!localStorage.getItem(k); } catch (e) { return false; } }
   function setFlag(k) { try { localStorage.setItem(k, '1'); } catch (e) { /* private mode */ } }
   function isStandalone() {
     return (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
@@ -921,8 +923,10 @@
     });
   }
 
-  function checkIn(qr) {
+  function checkIn(qr, at) {
     if (busy) return Promise.resolve();
+    if (qr.acct === DEMO_CODE) return demoScan(qr, at || Date.now());
+    if (DEMO) return demoOnly();
     if (!isIn()) return holdScan(qr);
     busy = true;
     buzz('tap');
@@ -1000,6 +1004,70 @@
         settle();
         scheduleFlush();
       });
+  }
+
+  // ------------------------------------------------------------------ the demonstration (?demo on the teacher's page)
+
+  var DEMO_CODE = 'DEMOdemo';
+
+  /** The clock of the phone against the one of the site: a phone set by hand can be an hour off. Resolves 0 without a connection. */
+  function clockError() {
+    return Promise.race([
+      fetch('../version.js', { method: 'HEAD', cache: 'no-store' }).then(function (r) {
+        var off = Date.parse(r.headers.get('date')) + 500 - Date.now();
+        return Math.abs(off) > 3000 ? off : 0;
+      }).catch(function () { return 0; }),
+      sleep(2500).then(function () { return 0; }),
+    ]);
+  }
+
+  /** Nothing is sent: the name of the lecture tells the phone when the code was on the screen (sessionId in demo-data.js). */
+  function demoScan(qr, at) {
+    var m = /^D([0-9A-Z])([0-9A-Z]{8})$/.exec(qr.sid);
+    if (!m) return Promise.resolve(toast('الرابط لا يحتوي رمز حضور صالحاً', 'bad'));
+    busy = true;
+    buzz('tap');
+    openSheet({ busy: true, title: 'جارٍ قراءة الرمز…' });
+    var each = parseInt(m[1], 36) || 2;
+    var shown = parseInt(m[2], 36) + qr.step * each * 1000;
+    return clockError().then(function (off) {
+      var age = Math.max(0, (at + off - shown) / 1000);
+      var good = age <= 12 && at + off - shown > -6000;
+      busy = false;
+      buzz(good ? 'ok' : 'bad');
+      openSheet({
+        kind: 'demo',
+        tone: good ? 'ok' : 'bad',
+        icon: good ? 'circleCheck' : 'circleX',
+        title: good ? 'نجح المسح' : 'انتهت صلاحية الرمز',
+        text: good ? 'قرأ هاتفك الرمز بعد ' + seconds(Math.max(0.1, age)) + ' من ظهوره على الشاشة.' : 'مضى على هذا الرمز ' + howLong(age) + '، وهو يتغيّر كل ' + seconds(each) + '.',
+        tips: good
+          ? ['هذا رمز تجربة: لم يُسجَّل حضور، ولم يُرسل شيء من هاتفك.', 'في المحاضرة الحقيقية يظهر اسمك على شاشة الأستاذ في هذه اللحظة.']
+          : ['لهذا لا تنفع صورة الرمز إذا أُرسلت إلى طالب غائب.', 'هذا رمز تجربة، ولم يُرسل شيء من هاتفك.'],
+        actions: [
+          DEMO ? { label: 'حسناً', cls: 'primary', close: true } : { label: 'شاهد صفحة الطالب', cls: 'primary', icon: 'user', onClick: function () { location.href = location.pathname + '?demo'; } },
+          DEMO ? null : { label: 'إغلاق', close: true },
+        ].filter(Boolean),
+      });
+    });
+  }
+
+  function seconds(n) {
+    n = Math.round(n * 10) / 10;
+    return n === 1 ? 'ثانية واحدة' : n === 2 ? 'ثانيتين' : n > 2 && n < 11 && n % 1 === 0 ? n + ' ثوانٍ' : n + ' ثانية';
+  }
+
+  function howLong(s) {
+    if (s < 90) return count(Math.round(s), ['ثانية', 'ثانيتان', 'ثوانٍ', 'ثانية']);
+    if (s < 5400) return count(Math.round(s / 60), ['دقيقة', 'دقيقتان', 'دقائق', 'دقيقة']);
+    return s < 129600 ? count(Math.round(s / 3600), ['ساعة', 'ساعتان', 'ساعات', 'ساعة']) : count(Math.round(s / 86400), ['يوم', 'يومان', 'أيام', 'يوماً']);
+  }
+
+  /** A code of a real lecture in the page of the invented student. */
+  function demoOnly() {
+    openSheet({ tone: 'info', icon: 'info', title: 'هذه صفحة التجربة', text: 'الرمز الذي مسحته لمحاضرة حقيقية. اخرج من التجربة ثم امسحه من صفحة الطالب.',
+      actions: [{ label: 'الخروج من التجربة', cls: 'primary', onClick: function () { location.href = location.pathname; } }, { label: 'رجوع', close: true }] });
+    return Promise.resolve();
   }
 
   /** Send saved scans and collect answers (also done by the service worker when the connection returns). */
@@ -1157,7 +1225,7 @@
   function takeHashCode() {
     var h = location.hash ? location.hash.slice(1) : '';
     if (h || location.search) { // the service worker opens the page with ?v after an update
-      try { history.replaceState(null, '', location.pathname); } catch (e) { /* old browser */ }
+      try { history.replaceState(null, '', location.pathname + (DEMO ? '?demo' : '')); } catch (e) { /* old browser */ }
     }
     if (!h) return null;
     var qr = O.parseCode('#' + h);
@@ -1264,11 +1332,27 @@
     $('btn-scan').disabled = true;
   }
 
+  /** The functions of the demonstration take the place of those that talk to the server, then the page starts as usual. */
+  function loadDemo() {
+    var s = document.createElement('script');
+    s.type = 'module';
+    s.src = 'demo.js';
+    s.onerror = function () { fatal('تعذّر فتح وضع التجربة. تحقق من الاتصال ثم أعد فتح الصفحة.'); };
+    document.head.appendChild(s);
+    $('demo-bar').hidden = false;
+  }
+
   function boot() {
     bind();
+    if (DEMO) return loadDemo();
+    return begin();
+  }
+
+  function begin(sample) {
     if (!CFG) return fatal('الموقع غير مهيأ بعد: لم يُربط بقاعدة البيانات. أبلغ الأستاذ.');
     if (!window.indexedDB) return fatal('هذا المتصفح لا يسمح بحفظ البيانات. افتح الصفحة في Chrome أو Safari وأوقف وضع التصفح الخاص.');
     var qr = takeHashCode();
+    var opened = window.performance && performance.timeOrigin || Date.now(); // the code in the link was scanned before the page opened
     Promise.all([O.getMeta('phone'), O.getMeta('account'), O.allItems(), O.getMeta('login'), O.getMeta('report')]).then(function (v) {
       phone = v[0] || '';
       items = v[2] || [];
@@ -1305,19 +1389,23 @@
       document.body.classList.remove('booting');
       if (isIn()) show('home');
       else showLogin();
+      if (sample) {
+        $('login-lead').textContent = 'الرقم والرمز لطالب خيالي وهما مكتوبان، اضغط «دخول».';
+        $('login-exam').value = sample.exam;
+        $('login-code').value = sample.code;
+      }
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
       registerWorker();
-      (qr ? checkIn(qr) : Promise.resolve()).then(wake).then(scheduleFlush);
+      (qr ? checkIn(qr, qr.acct === DEMO_CODE ? opened : 0) : Promise.resolve()).then(wake).then(scheduleFlush);
     }).catch(function (e) {
       console.error(e);
       fatal('تعذّر فتح التخزين في هذا المتصفح. أوقف وضع التصفح الخاص أو جرّب متصفحاً آخر.');
     });
   }
 
-  boot();
-
-  // for automated tests
+  // for demo.js and the automated tests
   window.__hadir = {
+    begin: begin,
     get items() { return items; },
     get phone() { return phone; },
     get account() { return account; },
@@ -1327,4 +1415,6 @@
     refresh: refresh,
     checkIn: function (text) { var qr = O.parseCode(text); return qr ? checkIn(qr) : null; },
   };
+
+  boot();
 })();

@@ -6,8 +6,8 @@
 importScripts('../version.js', 'outbox.js');
 const CACHE = `hadir-student-v3-${self.HADIR_BUILD}`; // v3: the pages with personal codes
 const ASSETS = [
-  './', 'index.html', 'student.css', 'student.js', 'icons.js', 'outbox.js', 'scanner.js', 'qr-worker.js', 'manifest.webmanifest',
-  '../config.js', '../js/core/absence.js', '../vendor/jsQR.min.js',
+  './', 'index.html', 'student.css', 'student.js', 'demo.js', 'icons.js', 'outbox.js', 'scanner.js', 'qr-worker.js', 'manifest.webmanifest',
+  '../config.js', '../js/core/absence.js', '../js/demo-data.js', '../vendor/jsQR.min.js',
   '../fonts/cairo-arabic-wght-normal.woff2', '../fonts/cairo-latin-wght-normal.woff2', '../fonts/reem-kufi-arabic-wght-normal.woff2',
   '../assets/logo.svg', '../assets/icon-192.png', '../assets/icon-512.png', '../assets/icon-maskable-512.png', '../assets/apple-touch-icon.png',
 ];
