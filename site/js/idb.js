@@ -40,10 +40,11 @@ export function putMany(db, store, values) {
   });
 }
 
-export function del(db, store, key) {
+export function delMany(db, store, keys) {
+  if (!keys.length) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(store, 'readwrite');
-    tx.objectStore(store).delete(key);
+    for (const k of keys) tx.objectStore(store).delete(k);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

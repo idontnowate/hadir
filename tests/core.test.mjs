@@ -513,3 +513,87 @@ test('absence rules in the statistics of a section, in the settings and in a bac
   for (const k of td.allKeys()) other.applyDoc(k, JSON.parse(JSON.stringify(td.docData(k))));
   assert.deepEqual([other.d.sections[0].planned, other.settings.absence.notice, other.settings.inst.university], [40, 6, 'جامعة المثال']);
 });
+
+// ------------------------------------------------------------------ department
+test('the department sees the numbers of every teacher, and each student across the subjects', async () => {
+  const { DeptData, weekStart, byWeek } = await import('../site/js/core/dept.js');
+  const start = new Date(2026, 9, 4, 8, 30).getTime(); // a Sunday
+  assert.equal(new Date(weekStart(start)).getDay(), 6);
+  assert.equal(weekStart(new Date(2026, 9, 2, 23).getTime()), weekStart(new Date(2026, 8, 26, 1).getTime()), 'Friday closes the week');
+  let now = start;
+  const teach = (subject, names, absentOf) => {
+    now = start;
+    const td = new TeacherData({ clock: () => now });
+    td.setProfile({ displayName: `أستاذ ${subject}`, subject });
+    const sec = td.addSection('morning', 'أ');
+    td.updateSection(sec.id, { stage: 'الثانية', planned: 30 });
+    td.addStudents(sec.id, names);
+    for (let i = 0; i < 8; i++) {
+      now = start + i * 3 * 86400000;
+      const ses = td.startSession(sec.id, `${subject === 'رياضيات' ? 'MATH' : 'PHYS'}00000${i}`, now);
+      for (const st of td.studentsOf(sec.id)) if (i >= (absentOf[st.studentNo] || 0)) td.setRecord(ses.id, st.id, { status: 'present', at: now, method: 'web', dev: 'x' });
+      td.endSession(ses.id, now + 3600000);
+    }
+    return td;
+  };
+  const math = teach('رياضيات', [{ name: 'أحمد علي', studentNo: '100-1' }, { name: 'زينب كريم', studentNo: '1002' }], { '100-1': 4 });
+  const phys = teach('فيزياء', [{ name: 'احمد علي حسن', studentNo: '١٠٠١' }, { name: 'سارة محمد', studentNo: '' }], { '١٠٠١': 2 });
+  const d = new DeptData({ clock: () => now });
+  const docs = (acc, td) => td.allKeys().map((key, i) => ({ acc, key, rev: i + 1, data: JSON.parse(JSON.stringify(td.docData(key))) }));
+  d.apply(docs('A', math));
+  d.apply(docs('B', phys));
+  const members = [{ id: 'H', name: 'رئيس القسم', subject: 'إدارة القسم', role: 'head' }, { id: 'A', name: 'x', subject: 'y', role: 'teacher' }, { id: 'B', name: 'x', subject: 'y', role: 'teacher' }, { id: 'C', name: 'جديد', role: 'pending' }];
+  let v = d.overview(members);
+  assert.deepEqual([v.totals.teachers, v.totals.sections, v.totals.students, v.totals.sessions, v.totals.pct], [2, 2, 3, 16, 81.3]);
+  assert.deepEqual(v.teachers.map((t) => [t.teacher, t.sessions, t.pct]), [['رئيس القسم', 0, null], ['أستاذ رياضيات', 8, 75], ['أستاذ فيزياء', 8, 87.5]]);
+  const [first] = v.students;
+  assert.deepEqual([first.name, first.level, first.missed, first.items.map((i) => [i.subject, i.stats.level, i.stats.absencePct])], ['أحمد علي', 'fail', 6, [['رياضيات', 'fail', 13.3], ['فيزياء', 'notice', 6.7]]]);
+  assert.deepEqual([v.levels.fail, v.levels.ok], [1, 2]);
+  assert.equal(v.weeks.reduce((n, w) => n + w.sessions, 0), 16);
+  assert.ok(v.weeks.every((w) => w.evening.all === 0 && w.morning.all === w.all));
+  // the rules of the department, and a lecture that was removed
+  d.setRules({ notice: 3, first: 5, final: 7, fail: 20, excused: 25 });
+  v = d.overview(members);
+  assert.deepEqual(v.students[0].items.map((i) => i.stats.level), ['final', 'first']);
+  d.apply([{ acc: 'A', key: 'ses:MATH000000', rev: 99, deleted: true, data: { id: 'MATH000000', del: 1, u: now + 10 } }]);
+  assert.equal(d.overview(members).totals.sessions, 15);
+  // weeks without lectures are there too
+  assert.deepEqual(byWeek([{ at: start, shift: 'morning', here: 1, all: 2 }, { at: start + 21 * 86400000, shift: 'evening', here: 2, all: 2 }]).map((w) => [w.sessions, w.pct, w.evening.pct]), [[1, 50, null], [0, null, null], [0, null, null], [1, 100, 100]]);
+});
+
+test('official lists: codes stay with the students, and a teacher sees what changed', async () => {
+  const { mergeOfficial, listDiff, splitBySection } = await import('../site/js/core/dept.js');
+  let r = mergeOfficial({ list: { stage: 'الثانية', shift: 'morning', name: 'أ' }, items: [{ name: 'أحمد علي', studentNo: '1001' }, { name: 'زينب كريم', studentNo: '1002', phone: '07701234567' }, { name: 'زينب كريم', studentNo: '1002' }, { name: 'سارة', studentNo: '1003', code: '445566' }] });
+  assert.deepEqual(r.count, { added: 3, changed: 0, removed: 0, same: 0 });
+  const a = r.list;
+  assert.ok(a.students.every((s) => /^\d{6}$/.test(s.code)) && a.students[2].code === '445566');
+  // the next file: one left, one corrected, one new, the others as they were
+  r = mergeOfficial({ list: { ...a }, all: [a], items: [{ name: 'أحمد علي حسن', studentNo: '١٠٠١' }, { name: 'سارة', studentNo: '1003' }, { name: 'نور', studentNo: '1004' }] });
+  assert.deepEqual(r.count, { added: 1, changed: 1, removed: 1, same: 1 });
+  assert.equal(r.list.students[0].code, a.students[0].code);
+  assert.ok(r.list.u > a.u);
+  assert.equal(mergeOfficial({ list: { ...a }, all: [a], items: [{ name: 'نور', studentNo: '1004' }], keepOthers: true }).list.students.length, 4);
+  // a student who moved to another section keeps the code
+  const b = mergeOfficial({ list: { stage: 'الثانية', shift: 'morning', name: 'ب' }, all: [a], items: [{ name: 'زينب كريم', studentNo: '1002' }] }).list;
+  assert.deepEqual([b.students[0].code, b.students[0].phone], [a.students[1].code, '07701234567']);
+  assert.throws(() => mergeOfficial({ list: { stage: 'الثانية', shift: 'morning', name: 'أ' }, all: [a], items: [] }), /موجودة/);
+
+  const td = new TeacherData({ clock: () => Date.now() });
+  const sec = td.addSection('morning', 'أ');
+  td.addStudents(sec.id, a.students);
+  assert.equal(listDiff(a, td.studentsOf(sec.id)).total, 0);
+  const d = listDiff(r.list, td.studentsOf(sec.id));
+  assert.deepEqual([d.added.map((s) => s.name), d.changed.map((c) => c.patch), d.removed.map((s) => s.name), d.same], [['نور'], [{ name: 'أحمد علي حسن' }], ['زينب كريم'], 1]);
+
+  const g = splitBySection([{ name: 'x', section: 'ب', stage: 'الأولى' }, { name: 'y', section: 'شعبة أ', stage: 'الأولى' }, { name: 'z', section: 'أ', shift: 'evening', stage: 'الأولى' }], {});
+  assert.deepEqual(g.map((x) => [x.shift, x.name, x.items.length]), [['morning', 'أ', 1], ['morning', 'ب', 1], ['evening', 'أ', 1]]);
+  assert.equal(splitBySection([{ name: 'x' }]), null);
+});
+
+test('a list for the whole department names the stage, shift and section of each student', async () => {
+  const { rowsToStudents } = await import('../site/js/xlsx.js');
+  const rows = rowsToStudents([['ت', 'اسم الطالب', 'الرقم الامتحاني', 'المرحلة', 'الدراسة', 'الشعبة'], ['1', 'أحمد علي حسين', '2025001', 'الثانية', 'صباحي', 'أ'], ['2', 'زينب كريم', '2025002', 'الثانية', 'المسائية', 'ب']]);
+  assert.deepEqual(rows, [
+    { name: 'أحمد علي حسين', studentNo: '2025001', phone: '', section: 'أ', stage: 'الثانية', shift: 'morning' },
+    { name: 'زينب كريم', studentNo: '2025002', phone: '', section: 'ب', stage: 'الثانية', shift: 'evening' }]);
+});

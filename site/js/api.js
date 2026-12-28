@@ -2,20 +2,22 @@
  * واجهة البيانات لصفحة الأستاذ: نفس أوامر النسخة السابقة لكنها تعمل داخل المتصفح.
  * البيانات تُحفظ على الجهاز وتُزامن مع الخادم، والرمز المتغير وقرار قبول مسح الطلاب يتمّان هنا.
  */
-import { TeacherData } from './core/model.js';
+import { TeacherData, LEVELS, sanitizeInst, percentsOf } from './core/model.js';
 import { Evaluator } from './core/evaluator.js';
 import { stepAt, stepStart, tokenFor, buildUrl } from './core/tokens.js';
 import { examKey } from './core/arabic.js';
 import { AppError, sectionLabel, toInt, randomId, fileSafe, today, sleep, cleanText } from './core/util.js';
 import { Remote, ERRORS, isOffline } from './remote.js';
 import { Syncer } from './sync.js';
+import { Department } from './dept.js';
+import { lectureRows, byWeek, mergeOfficial, listDiff, splitBySection } from './core/dept.js';
 import { qrSvg } from './qr.js';
 import * as xlsx from './xlsx.js';
 
 const CFG = self.HADIR_CONFIG || {};
 const MODE = CFG.local ? 'local' : 'cloud';
-const VERSION = '2.3.0';
-const SCHEMA = 3; // the version of hadir.sql (and server.py) this page needs, as told by the function `time`
+const VERSION = '3.0.0';
+const SCHEMA = 4; // the version of hadir.sql (and server.py) this page needs, as told by the function `time`
 const cloud = CFG.supabaseUrl && CFG.supabaseKey ? new Remote({ id: 'cloud', kind: 'cloud', url: CFG.supabaseUrl, key: CFG.supabaseKey }) : null;
 const local = MODE === 'local' ? new Remote({ id: 'local', kind: 'local', url: location.origin }) : null;
 const primary = MODE === 'local' ? local : cloud;
@@ -35,6 +37,8 @@ let session = null; // { account, tokens: { local?, cloud? } }
 let td = null;
 let syncer = null;
 let evaluator = null;
+let dept = null;
+let deptTimer = null;
 let ticker = null;
 let lastQr = null;
 let inboxTimer = null;
@@ -91,7 +95,69 @@ function withoutCode(sec) {
 }
 
 function sectionWithSummary(sec) {
-  return { ...sec, label: sectionLabel(sec), summary: td.sectionSummary(sec.id), codesDue: withoutCode(sec).length };
+  return { ...sec, label: sectionLabel(sec), summary: td.sectionSummary(sec.id), codesDue: withoutCode(sec).length, rules: td.rulesOf(sec), listDue: listDue(sec) };
+}
+
+// ------------------------------------------------------------------ department
+const officialList = (id) => (dept && dept.member && id ? dept.groups().find((g) => g.id === id) || null : null);
+
+/** How many students differ from the official list the section was taken from, since the teacher last looked at it. */
+function listDue(sec) {
+  const g = officialList(sec.grp);
+  return g && g.rev !== sec.grpRev ? listDiff(g, td.studentsOf(sec.id)).total : 0;
+}
+
+/** The names on the reports: those of the department over those the teacher wrote. */
+function identity() {
+  const { rules, ...info } = (dept && dept.info) || {};
+  return sanitizeInst(info, td.settings.inst);
+}
+
+function deptView() {
+  const me = dept && dept.me;
+  const out = { role: me ? me.role : null, available: schema === null || schema >= 4, pulledAt: dept ? dept.pulledAt : 0, checkedAt: dept ? dept.checkedAt : 0, error: dept ? dept.error : null, lists: [] };
+  if (!me) return out;
+  const { info, lists, members, ...rest } = me;
+  return { ...out, ...rest, info: info || {}, members: members || [], waiting: (members || []).filter((m) => m.role === 'pending').length,
+    lists: dept.member ? dept.groups().map(({ students, ...g }) => ({ ...g, count: (students || []).length, label: sectionLabel(g), used: td.d.sections.find((s) => s.grp === g.id)?.id || null })) : [] };
+}
+
+function onDeptChange() {
+  if (!td || !dept) return;
+  td.deptRules = dept.rules;
+  emit('dept:changed', deptView());
+}
+
+/** A function of the department on the server; the answer is what this account sees of its department now. */
+async function deptRpc(fn, params) {
+  need(dept, 'AUTH', ERRORS.AUTH);
+  const r = await dept.rpc(fn, params);
+  await dept.accept(r.dept || null);
+  if (dept.member) dept.refresh();
+  return deptView();
+}
+
+const deptInfo = (p) => ({ ...sanitizeInst(p), ...(p.rules ? { rules: percentsOf(p.rules) } : {}) });
+
+function needHead() {
+  need(dept && dept.isHead, 'NOT_HEAD', ERRORS.NOT_HEAD);
+}
+
+/** The section register: lectures and the mark of every student in each of them. */
+function sectionReport(data, sec, who) {
+  const sessions = data.sessionsOf(sec.id).filter((s) => s.status === 'closed').sort((a, b) => a.startedAt - b.startedAt);
+  const stats = data.studentStats(sec.id);
+  return {
+    ...who,
+    identity: identity(),
+    section: { ...sec, label: sectionLabel(sec), summary: data.sectionSummary(sec.id) },
+    rules: data.rulesOf(sec),
+    sessions: sessions.map((s) => ({ id: s.id, startedAt: s.startedAt, endedAt: s.endedAt, note: s.note || '', counts: data.sessionCounts(s) })),
+    students: data.studentsOf(sec.id).map((st) => ({
+      ...studentRow(st, stats),
+      marks: Object.fromEntries(sessions.map((s) => [s.id, st.createdAt > (s.endedAt || s.startedAt) ? null : data.getRecord(s.id, st.id)?.status || 'absent'])),
+    })),
+  };
 }
 
 function sessionView(ses) {
@@ -159,6 +225,8 @@ function bootstrap() {
     sections: td.listSections().map(sectionWithSummary),
     server: serverInfo(),
     live: liveView(),
+    dept: deptView(),
+    identity: identity(),
     version: VERSION,
     dataDir: '',
     mode: MODE,
@@ -401,7 +469,14 @@ function onAuthError(id) {
   delete session.tokens[id];
   setSession(session);
   if (syncer) syncer.removeRemote(id);
+  connectDept();
   onStatus();
+}
+
+/** The department lives where all its teachers are: on the website, or on the university's own server. */
+function connectDept() {
+  const r = cloud && session.tokens.cloud ? cloud : primary;
+  if (dept && r) dept.connect(r, session.tokens[r.id]);
 }
 
 // ------------------------------------------------------------------ account lifecycle
@@ -415,7 +490,10 @@ function closeAccount() {
   clearTimeout(inboxTimer);
   clearInterval(netTimer);
   clearInterval(clockTimer);
+  clearInterval(deptTimer);
   if (syncer) syncer.close();
+  if (dept) dept.close();
+  dept = null;
   ready = false;
   td = null;
   syncer = null;
@@ -431,6 +509,10 @@ async function openAccount(acc) {
   td = t;
   syncer = s;
   evaluator = new Evaluator({ td, onRecord });
+  dept = new Department({ accountId: acc.id, clock, onChange: onDeptChange, onAuthError });
+  await dept.open().catch((e) => console.error('department', e));
+  td.deptRules = dept.rules;
+  connectDept();
   for (const r of [primary, cloud]) if (r && session.tokens[r.id]) syncer.addRemote(r, session.tokens[r.id]);
   if (MODE === 'local') {
     await refreshNet();
@@ -451,6 +533,8 @@ async function openAccount(acc) {
   syncer.start();
   if (td.liveSession()) startTicker();
   scheduleInbox(400);
+  dept.refresh();
+  deptTimer = setInterval(() => { if (!document.hidden && dept) dept.refresh(); }, 10 * 60_000);
   lsSet(LS.last, { username: acc.username, displayName: account().displayName, subject: account().subject });
 }
 
@@ -500,10 +584,12 @@ const METHODS = {
   'app:info': () => ({ mode: MODE, version: VERSION, configured: !!primary, cloudConfigured: !!cloud }),
   'auth:register': async (p) => {
     need(primary, 'NOT_CONFIGURED', ERRORS.NOT_CONFIGURED);
-    const morning = toInt(p.morningCount, 0, 0, 28);
-    const evening = toInt(p.eveningCount, 0, 0, 28);
-    need(morning + evening > 0, 'BAD_INPUT', 'حدد عدد الشعب الصباحية أو المسائية');
-    const r = await primary.rpc('register', { p_username: p.username, p_password: p.password, p_display_name: p.displayName, p_subject: p.subject });
+    const head = p.kind === 'dept'; // the account of a department: it may have no sections of its own
+    const morning = head ? 0 : toInt(p.morningCount, 0, 0, 28);
+    const evening = head ? 0 : toInt(p.eveningCount, 0, 0, 28);
+    need(head || morning + evening > 0, 'BAD_INPUT', 'حدد عدد الشعب الصباحية أو المسائية');
+    need(!head || cleanText(p.department, 90).length >= 2, 'BAD_DEPT', ERRORS.BAD_DEPT);
+    const r = await primary.rpc('register', { p_username: p.username, p_password: p.password, p_display_name: p.displayName, p_subject: head ? 'إدارة القسم' : p.subject });
     const tokens = { [primary.id]: r.token };
     if (MODE === 'local' && p.alsoCloud) {
       const c = await tryCloud('register', {
@@ -517,7 +603,15 @@ const METHODS = {
     td.setSectionCounts(morning, evening);
     await syncer.commit();
     lsSet(LS.last, { username: r.account.username, displayName: r.account.displayName, subject: r.account.subject });
-    return { recoveryKey: r.recoveryKey, state: bootstrap(), cloudLinked: !!tokens.cloud };
+    // the account exists now: when this part fails, the department is created or joined from its page later
+    let deptError = '';
+    try {
+      if (head) await deptRpc('dept_create', { p_info: deptInfo({ department: p.department, college: p.college, university: p.university, head: r.account.displayName }) });
+      else if (p.joinCode) await deptRpc('dept_join', { p_code: p.joinCode });
+    } catch (e) {
+      deptError = e.message;
+    }
+    return { recoveryKey: r.recoveryKey, state: bootstrap(), cloudLinked: !!tokens.cloud, deptError };
   },
   'auth:login': async (p) => {
     need(primary, 'NOT_CONFIGURED', ERRORS.NOT_CONFIGURED);
@@ -577,6 +671,7 @@ const METHODS = {
     setSession(null);
     // a shared hall computer should not keep the teacher's data, unless something is still unsent
     if (id && !pending) await Syncer.wipe(id).catch(() => {});
+    if (id) await Department.wipe(id).catch(() => {});
     return true;
   },
   'app:bootstrap': async () => {
@@ -617,7 +712,7 @@ const METHODS = {
     endLive();
     closeAccount();
     setSession(null);
-    await Syncer.wipe(id);
+    await Promise.all([Syncer.wipe(id), Department.wipe(id)]);
     return true;
   },
   'account:linkCloud': async (p) => {
@@ -634,12 +729,15 @@ const METHODS = {
     setSession(session);
     syncer.addRemote(cloud, c.token);
     syncer.kick();
+    connectDept();
+    dept.refresh();
     return serverInfo();
   },
   'account:unlinkCloud': () => {
     delete session.tokens.cloud;
     setSession(session);
     syncer.removeRemote('cloud');
+    connectDept();
     return serverInfo();
   },
 
@@ -650,6 +748,7 @@ const METHODS = {
   'sections:list': () => td.listSections().map(sectionWithSummary),
   'sections:add': (p) => sectionWithSummary(td.addSection(p.shift, p.name)),
   'sections:rename': (p) => sectionWithSummary(td.renameSection(p.id, p.name)),
+  'sections:update': (p) => sectionWithSummary(td.updateSection(p.id, p.patch || {})),
   'sections:delete': (p) => {
     td.deleteSection(p.id);
     return true;
@@ -697,11 +796,21 @@ const METHODS = {
   'codes:sheet': (p) => {
     const acc = account();
     const url = codesUrl();
+    const head = { url, qr: url ? qrSvg(url) : null, identity: identity() };
+    if (p.listIds) { // the codes of the department: one for all subjects
+      needHead();
+      return {
+        ...head,
+        sections: dept.groups().filter((g) => p.listIds.includes(g.id)).map((g) => ({
+          id: g.id, label: [g.stage, sectionLabel(g)].filter(Boolean).join(' · '),
+          students: g.students.filter((st) => examKey(st.studentNo)).map((st) => ({ id: st.id, name: st.name, studentNo: st.studentNo, code: st.code })),
+        })),
+      };
+    }
     return {
+      ...head,
       subject: acc.subject,
       teacher: acc.displayName,
-      url,
-      qr: url ? qrSvg(url) : null,
       sections: codeSections(p.sectionIds).map((sec) => ({
         id: sec.id,
         label: sectionLabel(sec),
@@ -711,6 +820,11 @@ const METHODS = {
     };
   },
   'codes:export': async (p) => {
+    if (p.listIds) {
+      needHead();
+      const groups = dept.groups().filter((g) => p.listIds.includes(g.id));
+      return download(await xlsx.exportCodes({ groups, url: codesUrl() }), fileSafe(`رموز_الطلبة_${groups.length === 1 ? sectionLabel(groups[0]) : 'كل_الشعب'}_${today()}.xlsx`));
+    }
     const sections = codeSections(p.sectionIds);
     const acc = account();
     const which = sections.length === 1 ? sectionLabel(sections[0]) : 'كل_الشعب';
@@ -800,16 +914,17 @@ const METHODS = {
   'report:section': (p) => {
     const sec = td.getSection(p.sectionId);
     need(sec, 'NO_SECTION', 'الشعبة غير موجودة');
-    const sessions = td.sessionsOf(sec.id).filter((s) => s.status === 'closed').sort((a, b) => a.startedAt - b.startedAt);
-    const stats = td.studentStats(sec.id);
-    return {
-      section: sectionWithSummary(sec),
-      sessions: sessions.map((s) => ({ id: s.id, startedAt: s.startedAt, endedAt: s.endedAt })),
-      students: td.studentsOf(sec.id).map((st) => ({
-        ...studentRow(st, stats),
-        marks: Object.fromEntries(sessions.map((s) => [s.id, st.createdAt > (s.endedAt || s.startedAt) ? null : td.getRecord(s.id, st.id)?.status || 'absent'])),
-      })),
-    };
+    const acc = account();
+    return sectionReport(td, sec, { teacher: acc.displayName, subject: acc.subject });
+  },
+  /** The term so far: weeks, totals and how many students each absence level has. */
+  'stats:term': () => {
+    const rows = lectureRows(td).filter((l) => l.status === 'closed');
+    const levels = Object.fromEntries(Object.keys(LEVELS).map((k) => [k, 0]));
+    for (const sec of td.listSections()) for (const c of Object.values(td.studentStats(sec.id))) levels[c.level]++;
+    const here = rows.reduce((n, l) => n + l.here, 0);
+    const all = rows.reduce((n, l) => n + l.all, 0);
+    return { weeks: byWeek(rows), levels, sessions: rows.length, students: td.d.students.length, pct: all ? Math.round((here / all) * 1000) / 10 : null };
   },
   'atRisk:list': () => {
     const out = [];
@@ -817,10 +932,10 @@ const METHODS = {
       const stats = td.studentStats(sec.id);
       for (const st of td.studentsOf(sec.id)) {
         const c = stats[st.id];
-        if (c.level === 'warn' || c.level === 'fail') out.push({ id: st.id, name: st.name, sectionId: sec.id, section: sectionLabel(sec), stats: c });
+        if (LEVELS[c.level].rank >= LEVELS.notice.rank) out.push({ id: st.id, name: st.name, studentNo: st.studentNo, sectionId: sec.id, section: sectionLabel(sec), stats: c });
       }
     }
-    return out.sort((a, b) => b.stats.absencePct - a.stats.absencePct);
+    return out.sort((a, b) => LEVELS[b.stats.level].rank - LEVELS[a.stats.level].rank || b.stats.absencePct - a.stats.absencePct || a.name.localeCompare(b.name, 'ar'));
   },
   'recent:sessions': () => td.d.sessions
     .filter((s) => td.getSection(s.sectionId))
@@ -831,11 +946,11 @@ const METHODS = {
     const sec = td.getSection(p.sectionId);
     need(sec, 'NO_SECTION', 'الشعبة غير موجودة');
     const acc = account();
-    return download(await xlsx.exportSections({ td, account: acc, sections: [sec] }), fileSafe(`حضور_${acc.subject}_${sectionLabel(sec)}_${today()}.xlsx`));
+    return download(await xlsx.exportSections({ td, account: acc, sections: [sec], identity: identity() }), fileSafe(`حضور_${acc.subject}_${sectionLabel(sec)}_${today()}.xlsx`));
   },
   'export:all': async () => {
     const acc = account();
-    return download(await xlsx.exportSections({ td, account: acc, sections: td.listSections() }), fileSafe(`حضور_${acc.subject}_كل_الشعب_${today()}.xlsx`));
+    return download(await xlsx.exportSections({ td, account: acc, sections: td.listSections(), identity: identity() }), fileSafe(`حضور_${acc.subject}_كل_الشعب_${today()}.xlsx`));
   },
   'export:session': async (p) => {
     const ses = td.getSession(p.id);
@@ -843,7 +958,110 @@ const METHODS = {
     const acc = account();
     const d = new Date(ses.startedAt);
     const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    return download(await xlsx.exportSession({ td, account: acc, session: ses }), fileSafe(`حضور_${acc.subject}_${sectionLabel(td.getSection(ses.sectionId))}_${day}.xlsx`));
+    return download(await xlsx.exportSession({ td, account: acc, session: ses, identity: identity() }), fileSafe(`حضور_${acc.subject}_${sectionLabel(td.getSection(ses.sectionId))}_${day}.xlsx`));
+  },
+  'export:dept': async () => {
+    needHead();
+    return download(await xlsx.exportDept({ view: dept.overview(), identity: identity() }), fileSafe(`متابعة_الحضور_${dept.info.department || 'القسم'}_${today()}.xlsx`));
+  },
+
+  // ---- department
+  'dept:get': () => deptView(),
+  'dept:refresh': async () => {
+    await dept.refresh();
+    return deptView();
+  },
+  'dept:create': (p) => deptRpc('dept_create', { p_info: deptInfo(p.info || {}) }),
+  'dept:join': (p) => deptRpc('dept_join', { p_code: p.code }),
+  'dept:save': (p) => deptRpc('dept_save', { p_info: deptInfo(p.info || {}) }),
+  'dept:newCode': () => deptRpc('dept_code'),
+  'dept:member': (p) => deptRpc('dept_member', { p_account: p.id, p_role: p.role }),
+  'dept:leave': () => deptRpc('dept_member', { p_account: session.account.id, p_role: 'none' }),
+  'dept:delete': async (p) => {
+    await dept.rpc('dept_delete', { p_password: p.password });
+    await dept.accept(null);
+    return deptView();
+  },
+  /** What the head sees; pull: ask the server for what changed first. */
+  'dept:overview': async (p) => {
+    needHead();
+    if (p.pull) await dept.pull();
+    needHead();
+    return { ...dept.overview(), error: dept.error, pulledAt: dept.pulledAt };
+  },
+  'dept:section': (p) => {
+    needHead();
+    const t = dept.data.teachers.get(p.acc);
+    const sec = t && t.td.getSection(p.id);
+    need(sec, 'NO_SECTION', 'الشعبة غير موجودة');
+    const m = dept.overview().teachers.find((x) => x.acc === p.acc);
+    return sectionReport(t.td, sec, { teacher: m.teacher, subject: m.subject });
+  },
+  'dept:list': (p) => {
+    const g = officialList(p.id);
+    need(g, 'NOT_FOUND', 'القائمة غير موجودة');
+    return { ...g, label: sectionLabel(g) };
+  },
+  /** Students of a file or of pasted text, with the lists they would make; nothing is saved. */
+  'dept:readList': async (p) => {
+    needHead();
+    const items = p.file ? await xlsx.importStudentsFile(p.file, { everySheet: true }) : xlsx.parseText(String(p.text || ''));
+    return { file: p.file ? p.file.name : '', items, groups: splitBySection(items, { stage: p.stage, shift: p.shift }) };
+  },
+  'dept:previewList': (p) => {
+    needHead();
+    const all = dept.groups();
+    const old = all.find((g) => (p.list.id ? g.id === p.list.id : g.stage === cleanText(p.list.stage, 40) && g.shift === p.list.shift && g.name === cleanText(p.list.name, 30)));
+    return mergeOfficial({ list: { ...(old || {}), ...p.list, id: old ? old.id : undefined, students: old ? old.students : [] }, all, items: p.items || (old ? old.students : []), keepOthers: !!p.keepOthers, now: clock() });
+  },
+  'dept:saveLists': async (p) => {
+    needHead();
+    await dept.saveLists(p.lists);
+    return deptView();
+  },
+  'dept:deleteList': async (p) => {
+    needHead();
+    await dept.saveLists([{ id: p.id }], { deleted: true });
+    return deptView();
+  },
+  /** A teacher takes an official list: a new section, or the students of one that exists. */
+  'dept:takeList': (p) => {
+    const g = officialList(p.id);
+    need(g, 'NOT_FOUND', 'القائمة غير موجودة');
+    const sec = p.sectionId ? td.getSection(p.sectionId)
+      : td.listSections().find((s) => s.shift === g.shift && s.name === g.name && !td.studentsOf(s.id).length) || td.addSection(g.shift, g.name);
+    td.updateSection(sec.id, { stage: g.stage, grp: g.id, grpRev: g.rev });
+    const r = td.addStudents(sec.id, g.students);
+    return { section: sectionWithSummary(td.getSection(sec.id)), added: r.added.length, updated: r.updated.length };
+  },
+  'dept:listDiff': (p) => {
+    const sec = td.getSection(p.sectionId);
+    const g = sec && officialList(sec.grp);
+    need(g, 'NOT_FOUND', 'القائمة غير موجودة');
+    return { list: { id: g.id, label: sectionLabel(g), stage: g.stage }, ...listDiff(g, td.studentsOf(sec.id)) };
+  },
+  'dept:applyDiff': (p) => {
+    const sec = td.getSection(p.sectionId);
+    const g = sec && officialList(sec.grp);
+    need(g, 'NOT_FOUND', 'القائمة غير موجودة');
+    const d = listDiff(g, td.studentsOf(sec.id));
+    td.deleteStudents(d.removed.filter((s) => (p.remove || []).includes(s.id)).map((s) => s.id));
+    for (const c of d.changed) {
+      const { code, ...patch } = c.patch;
+      if (Object.keys(patch).length) td.updateStudent(c.id, patch);
+    }
+    td.addStudents(sec.id, g.students); // the new ones, and the personal codes of the department
+    td.updateSection(sec.id, { grp: g.id, grpRev: g.rev });
+    return sectionWithSummary(td.getSection(sec.id));
+  },
+
+  /** A new term: the lectures go, and with `students` the lists too; the page has saved a backup before. */
+  'term:new': (p) => {
+    need(!td.liveSession(), 'LIVE', 'أنهِ أخذ الحضور المفتوح أولاً');
+    for (const s of [...td.d.sessions]) td.deleteSession(s.id);
+    if (p.students) td.deleteStudents(td.d.students.map((s) => s.id));
+    if (p.inst) td.updateSettings({ inst: { ...td.settings.inst, ...p.inst } });
+    return bootstrap();
   },
   'file:reveal': () => true,
 

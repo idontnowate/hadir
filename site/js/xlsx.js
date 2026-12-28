@@ -1,7 +1,7 @@
 /* تصدير سجلات الحضور إلى Excel واستيراد أسماء الطلاب (مكتبة ExcelJS تُحمَّل عند الحاجة فقط). */
 import { cleanText, sectionLabel } from './core/util.js';
 import { toLatinDigits } from './core/arabic.js';
-import { cleanCode } from './core/model.js';
+import { cleanCode, LEVELS } from './core/model.js';
 
 let lib = null;
 function loadExcel() {
@@ -31,7 +31,12 @@ const STATUS_CELL = {
 };
 const STATUS_TEXT = { present: 'حاضر', late: 'متأخر', excused: 'مجاز', pending: 'بانتظار الموافقة', absent: 'غائب' };
 const METHOD_TEXT = { app: 'تطبيق الطالب', web: 'الموقع (إنترنت)', lan: 'شبكة القاعة', manual: 'يدوي', offline: 'بدون اتصال (أُرسل لاحقاً)', qr: 'رمز QR' };
-const LEVEL_TEXT = { ok: 'منتظم', warn: 'إنذار', fail: 'تجاوز نسبة الغياب', none: '—' };
+const LEVEL_CELL = {
+  notice: { fill: 'FFFEF9C3', font: 'FF854D0E' },
+  first: { fill: 'FFFFEDD5', font: 'FFC2410C' },
+  final: { fill: 'FFFED7AA', font: 'FF9A3412' },
+  fail: { fill: 'FFFEE2E2', font: 'FFB91C1C' },
+};
 
 // ------------------------------------------------------------------ import
 
@@ -54,6 +59,9 @@ const EXAM_HEAD = /(امتحان|exam)/i;
 const NO_HEAD = /(رقم|الرقم|\bid\b|\bno\b|number|كود)/i;
 const SECRET_HEAD = /(رمز|كود)[\s_-]*(ال)?(شخصي|سري|دخول)|رقم[\s_-]*(ال)?سري|كلمة[\s_-]*(ال)?(مرور|سر)|passw|passcode|\bpin\b/i;
 const CODE_HEAD = /(^|[\s_\-/(])(ال)?(رمز|كود)($|[\s_\-/)])|\bcode\b/i;
+const STAGE_HEAD = /(^|[\s_\-/(])(ال)?(مرحلة|مرحله)|\bstage\b/i;
+const SHIFT_HEAD = /(^|[\s_\-/(])(ال)?(دوام|دراسة|دراسه|وجبة)($|[\s_\-/)])|\bshift\b/i;
+const SECTION_HEAD = /(^|[\s_\-/(])(ال)?(شعبة|شعبه|كروب|مجموعة|مجموعه)($|[\s_\-/)])|\b(section|group)\b/i;
 const SEQ_HEAD = /^(ت|م|#|ر\.?ت|تسلسل|التسلسل|seq)$/i;
 
 /** Strip "1-", "١)", "3." numbering in front of a pasted name. */
@@ -78,9 +86,11 @@ function tidyPhone(s) {
   return /^7\d{9}$/.test(d) ? `0${d}` : d;
 }
 
+const shiftOf = (s) => (/مسائ|مسا[ءئ]|evening/i.test(s) ? 'evening' : /صباح|morning/i.test(s) ? 'morning' : '');
+
 /**
  * Pick the name, exam number, phone and personal code columns from a grid of rows (array of arrays of strings).
- * The code is taken only from a column that says so in its heading.
+ * The code, and the stage, shift and section of the student, are taken only from columns that say so in their heading.
  */
 function rowsToStudents(rows) {
   rows = rows.map((r) => r.map((c) => cleanText(c, 200))).filter((r) => r.some((c) => c));
@@ -95,9 +105,13 @@ function rowsToStudents(rows) {
   let noCol = -1;
   let phoneCol = -1;
   let codeCol = -1;
+  let [stageCol, shiftCol, sectionCol] = [-1, -1, -1];
   if (header) {
-    const find = (re) => header.findIndex((c, i) => ![nameCol, phoneCol, noCol, codeCol].includes(i) && re.test(c) && !SEQ_HEAD.test(c.trim()));
+    const find = (re) => header.findIndex((c, i) => ![nameCol, phoneCol, noCol, codeCol, stageCol, shiftCol, sectionCol].includes(i) && re.test(c) && !SEQ_HEAD.test(c.trim()));
     nameCol = header.findIndex((c) => NAME_HEAD.test(c) && !PHONE_HEAD.test(c));
+    sectionCol = find(SECTION_HEAD);
+    stageCol = find(STAGE_HEAD);
+    shiftCol = find(SHIFT_HEAD);
     phoneCol = find(PHONE_HEAD);
     noCol = find(EXAM_HEAD);
     codeCol = find(SECRET_HEAD);
@@ -130,7 +144,7 @@ function rowsToStudents(rows) {
   if (noCol < 0) {
     // A number-looking column (not a 1,2,3 sequence, not the phones).
     for (let c = 0; c < width; c++) {
-      if (c === nameCol || c === phoneCol || c === codeCol) continue;
+      if ([nameCol, phoneCol, codeCol, stageCol, shiftCol, sectionCol].includes(c)) continue;
       const vals = filled(c).map(toLatinDigits);
       if (vals.length < Math.max(1, body.length * 0.5)) continue;
       const idLike = vals.filter((v) => /^[A-Za-z0-9\-/]{3,}$/.test(v));
@@ -150,6 +164,9 @@ function rowsToStudents(rows) {
       studentNo: noCol >= 0 ? toLatinDigits(r[noCol] || '').trim() : '',
       phone: phoneCol >= 0 ? tidyPhone(r[phoneCol]) : '',
       ...(codeCol >= 0 && cleanCode(r[codeCol]) ? { code: cleanCode(r[codeCol]) } : {}),
+      ...(sectionCol >= 0 && r[sectionCol] ? { section: r[sectionCol] } : {}),
+      ...(stageCol >= 0 && r[stageCol] ? { stage: r[stageCol] } : {}),
+      ...(shiftCol >= 0 && shiftOf(r[shiftCol] || '') ? { shift: shiftOf(r[shiftCol]) } : {}),
     });
   }
   return out;
@@ -200,7 +217,16 @@ function parseText(text) {
   return rowsToStudents(rows);
 }
 
-async function importStudentsFile(file) {
+/** "صباحي - أ", "شعبة ب مسائي": the shift and section a worksheet is named after. */
+function sectionOfSheet(title) {
+  const shift = shiftOf(title);
+  const rest = cleanText(title, 60).replace(/(صباحي|الصباحي|صباحية|مسائي|المسائي|مسائية|morning|evening)/gi, ' ');
+  const m = rest.match(/(?:شعبة|شعبه|كروب|section|group)\s*[-:_]?\s*([^\s\-_:()]+)/i) || rest.match(/^\s*[-:_]?\s*([^\s\-_:()]{1,3})\s*[-:_]?\s*$/);
+  return { ...(m && !/^(ورقة|sheet)/i.test(m[1]) ? { section: m[1] } : {}), ...(shift ? { shift } : {}) };
+}
+
+/** The students of a file. everySheet: of all worksheets, each with the section its worksheet is named after. */
+async function importStudentsFile(file, { everySheet = false } = {}) {
   const ext = (String(file.name || '').toLowerCase().match(/\.[a-z0-9]+$/) || [''])[0];
   if (ext === '.xlsx' || ext === '.xlsm') {
     const ExcelJS = await loadExcel();
@@ -214,7 +240,8 @@ async function importStudentsFile(file) {
         rows.push(vals.map(cellText));
       });
       const list = rowsToStudents(rows);
-      if (list.length > best.length) best = list;
+      if (everySheet) best.push(...list.map((s) => ({ ...(wb.worksheets.length > 1 ? sectionOfSheet(ws.name) : {}), ...s })));
+      else if (list.length > best.length) best = list;
     }
     return best;
   }
@@ -258,37 +285,50 @@ function styleHeader(row, fill = 'FF0F766E') {
   row.height = 34;
 }
 
-function titleRows(ws, title, subtitle, span) {
-  ws.addRow([title]);
-  ws.mergeCells(1, 1, 1, Math.max(span, 3));
-  const t = ws.getCell(1, 1);
-  t.font = { bold: true, size: 15, color: { argb: 'FF0F766E' }, name: 'Arial' };
-  t.alignment = { horizontal: 'center' };
-  ws.getRow(1).height = 26;
-  ws.addRow([subtitle]);
-  ws.mergeCells(2, 1, 2, Math.max(span, 3));
-  const s = ws.getCell(2, 1);
-  s.font = { size: 11, color: { argb: 'FF475569' }, name: 'Arial' };
-  s.alignment = { horizontal: 'center' };
+/** The names of the university, college and department in one line. */
+const instLine = (inst) => [inst?.university, inst?.college, inst?.department].filter(Boolean).join(' - ');
+
+/** The lines above a table; returns how many rows they take with the heading of the table. */
+function titleRows(ws, title, subtitle, span, inst) {
+  const line = (text, font, height) => {
+    const row = ws.addRow([text]);
+    ws.mergeCells(row.number, 1, row.number, Math.max(span, 3));
+    row.getCell(1).font = { name: 'Arial', ...font };
+    row.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' };
+    if (height) row.height = height;
+  };
+  if (instLine(inst)) line(instLine(inst), { bold: true, size: 12, color: { argb: 'FF334155' } }, 20);
+  line(title, { bold: true, size: 15, color: { argb: 'FF0F766E' } }, 26);
+  line(subtitle, { size: 11, color: { argb: 'FF475569' } });
   ws.addRow([]);
+  return ws.rowCount + 1;
+}
+
+function levelCell(cell, level) {
+  const sty = LEVEL_CELL[level];
+  if (!sty) return;
+  cell.font = { name: 'Arial', bold: true, color: { argb: sty.font } };
+  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: sty.fill } };
 }
 
 /** One worksheet: students x lectures, with totals and absence status. */
-function addSectionSheet(wb, used, { td, account, section }) {
+function addSectionSheet(wb, used, { td, account, section, identity }) {
   const students = td.studentsOf(section.id);
   const sessions = td.sessionsOf(section.id).filter((s) => s.status === 'closed').sort((a, b) => a.startedAt - b.startedAt);
   const stats = td.studentStats(section.id);
+  const rules = td.rulesOf(section);
   const ws = wb.addWorksheet(safeSheetName(`${section.shift === 'morning' ? 'صباحي' : 'مسائي'} - ${section.name}`, used), {
-    views: [{ rightToLeft: true, state: 'frozen', xSplit: 3, ySplit: 4 }],
     pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
   });
-  const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', ...sessions.map((s) => `${fmtDate(s.startedAt, { month: '2-digit', day: '2-digit' })}\n${fmtTime(s.startedAt)}`), 'حضور', 'تأخير', 'مجاز', 'غياب', 'نسبة الحضور', 'نسبة الغياب', 'الحالة'];
-  titleRows(
+  const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', ...sessions.map((s) => `${fmtDate(s.startedAt, { month: '2-digit', day: '2-digit' })}\n${fmtTime(s.startedAt)}`), 'حضور', 'تأخير', 'مجاز', 'غياب', 'نسبة الحضور', 'نسبة الغياب', 'مع المجاز', 'الحالة'];
+  const top = titleRows(
     ws,
     `سجل حضور مادة ${account.subject} - ${sectionLabel(section)}`,
-    `الأستاذ: ${account.displayName}   |   عدد المحاضرات: ${sessions.length}   |   عدد الطلاب: ${students.length}   |   تاريخ التصدير: ${fmtDate(Date.now())}`,
+    [section.stage || identity?.stage, `الأستاذ: ${account.displayName}`, `المحاضرات: ${sessions.length}${rules.planned ? ` من ${Math.max(rules.planned, sessions.length)}` : ''}`, `الطلاب: ${students.length}`, `تاريخ التصدير: ${fmtDate(Date.now())}`].filter(Boolean).join('   |   '),
     head.length,
+    identity,
   );
+  ws.views = [{ rightToLeft: true, state: 'frozen', xSplit: 3, ySplit: top }];
   styleHeader(ws.addRow(head));
   students.forEach((st, i) => {
     const c = stats[st.id];
@@ -302,7 +342,8 @@ function addSectionSheet(wb, used, { td, account, section }) {
       c.present, c.late, c.excused, c.absent + c.pending,
       c.attendancePct == null ? '' : c.attendancePct / 100,
       c.total ? c.absencePct / 100 : '',
-      LEVEL_TEXT[c.level],
+      c.total ? c.allAbsencePct / 100 : '',
+      LEVELS[c.level].label,
     ]);
     row.eachCell({ includeEmpty: true }, (cell, col) => {
       cell.border = BORDER;
@@ -320,46 +361,54 @@ function addSectionSheet(wb, used, { td, account, section }) {
     const base = 4 + sessions.length;
     row.getCell(base + 4).numFmt = '0%';
     row.getCell(base + 5).numFmt = '0.0%';
-    const lvl = row.getCell(base + 6);
-    if (c.level === 'fail') { lvl.font = { name: 'Arial', bold: true, color: { argb: 'FFB91C1C' } }; lvl.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } }; }
-    if (c.level === 'warn') { lvl.font = { name: 'Arial', bold: true, color: { argb: 'FFC2410C' } }; lvl.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFEDD5' } }; }
+    row.getCell(base + 6).numFmt = '0.0%';
+    levelCell(row.getCell(base + 7), c.level);
   });
   ws.getColumn(1).width = 5;
   ws.getColumn(2).width = 34;
   ws.getColumn(3).width = 16;
   for (let k = 0; k < sessions.length; k++) ws.getColumn(4 + k).width = 9;
   const base = 4 + sessions.length;
-  for (let k = 0; k < 6; k++) ws.getColumn(base + k).width = 11;
-  ws.getColumn(base + 6).width = 18;
+  for (let k = 0; k < 7; k++) ws.getColumn(base + k).width = 11;
+  ws.getColumn(base + 7).width = 18;
   ws.addRow([]);
-  const legend = ws.addRow(['', '✓ حاضر    ت متأخر    م مجاز    ✗ غائب    ؟ بانتظار موافقة الأستاذ']);
-  legend.getCell(2).font = { name: 'Arial', color: { argb: 'FF64748B' } };
+  for (const text of [
+    '✓ حاضر    ت متأخر    م مجاز    ✗ غائب    ؟ بانتظار موافقة الأستاذ',
+    `نسبة الغياب من ${rules.planned ? `${rules.planned} محاضرة مقررة للفصل (أو من المقامة إذا زادت عليها)` : 'المحاضرات المقامة'}. ${rulesText(rules)}`,
+  ]) ws.addRow(['', text]).getCell(2).font = { name: 'Arial', color: { argb: 'FF64748B' } };
   return ws;
 }
 
-async function exportSections({ td, account, sections }) {
+/** The absence rules in one sentence. */
+function rulesText(r) {
+  return [r.notice && `تنبيه عند ${r.notice}%`, r.first && `إنذار أولي عند ${r.first}%`, `إنذار نهائي عند ${r.final}%`, `رسوب بالغياب فوق ${r.fail}% بلا عذر أو ${r.excused}% مع العذر`].filter(Boolean).join('، ');
+}
+
+async function exportSections({ td, account, sections, identity }) {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Hadir';
   wb.created = new Date();
   const used = new Set();
-  for (const section of sections) addSectionSheet(wb, used, { td, account, section });
+  for (const section of sections) addSectionSheet(wb, used, { td, account, section, identity });
   return toBlob(wb);
 }
 
-async function exportSession({ td, account, session }) {
+async function exportSession({ td, account, session, identity }) {
   const section = td.getSection(session.sectionId);
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet('الحضور', { views: [{ rightToLeft: true, state: 'frozen', ySplit: 4 }] });
+  const ws = wb.addWorksheet('الحضور');
   const head = ['ت', 'اسم الطالب', 'الرقم الامتحاني', 'الحالة', 'وقت التسجيل', 'طريقة التسجيل'];
   const c = td.sessionCounts(session);
-  titleRows(
+  const top = titleRows(
     ws,
     `حضور مادة ${account.subject} - ${sectionLabel(section)}`,
     `${fmtDate(session.startedAt, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} - ${fmtTime(session.startedAt)}   |   الحاضرون: ${c.present + c.late} من ${c.total}`,
     head.length,
+    identity,
   );
+  ws.views = [{ rightToLeft: true, state: 'frozen', ySplit: top }];
   styleHeader(ws.addRow(head));
   td.studentsOf(session.sectionId).forEach((st, i) => {
     const r = td.getRecord(session.id, st.id);
@@ -379,12 +428,12 @@ async function exportSession({ td, account, session }) {
 }
 
 /** The personal codes to hand out: one worksheet per section. */
-async function exportCodes({ td, account, sections, url }) {
+async function exportCodes({ td, account, sections, groups, url }) {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
   const used = new Set();
-  for (const section of sections) {
-    const students = td.studentsOf(section.id);
+  for (const section of groups || sections) {
+    const students = groups ? section.students : td.studentsOf(section.id);
     const ws = wb.addWorksheet(safeSheetName(`${section.shift === 'morning' ? 'صباحي' : 'مسائي'} - ${section.name}`, used), {
       views: [{ rightToLeft: true, state: 'frozen', ySplit: 4 }],
       pageSetup: { orientation: 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 },
@@ -392,7 +441,7 @@ async function exportCodes({ td, account, sections, url }) {
     // numbers and codes as text, so that Excel shows them as they are
     ws.getColumn(3).numFmt = '@';
     ws.getColumn(4).numFmt = '@';
-    titleRows(ws, `الرموز الشخصية - مادة ${account.subject} - ${sectionLabel(section)}`, [url && `صفحة الطالب: ${url}`, 'سلّم كل طالب رمزه وحده'].filter(Boolean).join('   |   '), 4);
+    titleRows(ws, `الرموز الشخصية - ${groups ? section.stage : `مادة ${account.subject}`} - ${sectionLabel(section)}`, [url && `صفحة الطالب: ${url}`, 'سلّم كل طالب رمزه وحده'].filter(Boolean).join('   |   '), 4);
     styleHeader(ws.addRow(['ت', 'الاسم', 'الرقم الامتحاني', 'الرمز الشخصي']));
     students.forEach((st, i) => {
       const row = ws.addRow([i + 1, st.name, st.studentNo || '', st.code || '']);
@@ -405,6 +454,62 @@ async function exportCodes({ td, account, sections, url }) {
     });
     [6, 38, 20, 20].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
   }
+  return toBlob(wb);
+}
+
+/** A plain table on its own worksheet: head is [title, width, number format]. */
+function tableSheet(wb, used, { name, title, subtitle, identity, head, rows, landscape = true, level }) {
+  const ws = wb.addWorksheet(safeSheetName(name, used), { pageSetup: { orientation: landscape ? 'landscape' : 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 } });
+  const top = titleRows(ws, title, subtitle, head.length + 1, identity);
+  ws.views = [{ rightToLeft: true, state: 'frozen', ySplit: top }];
+  styleHeader(ws.addRow(['ت', ...head.map((h) => h[0])]));
+  rows.forEach((r, i) => {
+    const row = ws.addRow([i + 1, ...r]);
+    row.eachCell({ includeEmpty: true }, (cell, col) => {
+      cell.border = BORDER;
+      cell.font = { name: 'Arial', size: 11 };
+      cell.alignment = { horizontal: col > 1 && head[col - 2][1] > 20 ? 'right' : 'center', vertical: 'middle' };
+      if (col > 1 && head[col - 2][2]) cell.numFmt = head[col - 2][2];
+    });
+    if (level) levelCell(row.getCell(level.col), level.of[i]);
+  });
+  ws.getColumn(1).width = 5;
+  head.forEach((h, i) => { ws.getColumn(i + 2).width = h[1]; });
+  if (rows.length) ws.autoFilter = { from: { row: top, column: 1 }, to: { row: top + rows.length, column: head.length + 1 } };
+}
+
+/** The follow-up of a department: absences and warnings, teachers, sections, and students across their subjects. */
+async function exportDept({ view, identity }) {
+  const ExcelJS = await loadExcel();
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Hadir';
+  const used = new Set();
+  const subtitle = `حتى ${fmtDate(Date.now(), { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`;
+  const share = (v) => (v == null ? '' : v / 100);
+  const due = view.students.flatMap((s) => s.items.filter((i) => LEVELS[i.stats.level].rank >= LEVELS.notice.rank).map((i) => ({ s, i })))
+    .sort((a, b) => LEVELS[b.i.stats.level].rank - LEVELS[a.i.stats.level].rank || b.i.stats.absencePct - a.i.stats.absencePct);
+  tableSheet(wb, used, {
+    name: 'الغياب والإنذارات', title: 'الطلبة الذين بلغوا نسب التنبيه والإنذار', subtitle, identity,
+    head: [['اسم الطالب', 32], ['الرقم الامتحاني', 16], ['المرحلة', 14], ['المادة', 22], ['الأستاذ', 24], ['الشعبة', 18], ['المقامة', 9], ['المقررة', 9], ['غياب', 8], ['مجاز', 8], ['نسبة الغياب', 11, '0.0%'], ['مع المجاز', 11, '0.0%'], ['الحالة', 16]],
+    rows: due.map(({ s, i }) => [s.name, s.studentNo, i.stage || '', i.subject, i.teacher, i.section, i.stats.total, i.stats.base, i.stats.missed, i.stats.excused, share(i.stats.absencePct), share(i.stats.allAbsencePct), LEVELS[i.stats.level].label]),
+    level: { col: 14, of: due.map(({ i }) => i.stats.level) },
+  });
+  tableSheet(wb, used, {
+    name: 'الأساتذة', title: 'متابعة أخذ الحضور حسب الأستاذ', subtitle, identity,
+    head: [['الأستاذ', 28], ['المادة', 24], ['الشعب', 9], ['الطلبة', 9], ['المحاضرات', 11], ['نسبة الحضور', 12, '0.0%'], ['آخر محاضرة', 16], ['تنبيه', 9], ['إنذار', 9], ['راسب بالغياب', 13]],
+    rows: view.teachers.map((t) => [t.teacher, t.subject, t.sections, t.students, t.sessions, share(t.pct), t.lastAt ? fmtDate(t.lastAt) : 'لم يبدأ', t.levels.notice, t.levels.first + t.levels.final, t.levels.fail]),
+  });
+  tableSheet(wb, used, {
+    name: 'الشعب', title: 'الحضور حسب الشعبة والمادة', subtitle, identity,
+    head: [['المرحلة', 14], ['الشعبة', 20], ['المادة', 24], ['الأستاذ', 28], ['الطلبة', 9], ['المقامة', 10], ['المقررة', 10], ['نسبة الحضور', 12, '0.0%'], ['آخر محاضرة', 16]],
+    rows: view.sections.map((s) => [s.stage, s.label, s.subject, s.teacher, s.count, s.sessions, s.planned || '', share(s.pct), s.lastAt ? fmtDate(s.lastAt) : '']),
+  });
+  tableSheet(wb, used, {
+    name: 'الطلبة', title: 'حضور الطلبة في كل المواد', subtitle, identity,
+    head: [['اسم الطالب', 32], ['الرقم الامتحاني', 16], ['المرحلة', 14], ['المواد', 9], ['المحاضرات', 11], ['غياب بلا عذر', 12], ['نسبة الحضور', 12, '0.0%'], ['أعلى حالة', 16]],
+    rows: view.students.map((s) => [s.name, s.studentNo, s.stage, s.items.length, s.held, s.missed, share(s.pct), LEVELS[s.level].label]),
+    level: { col: 9, of: view.students.map((s) => s.level) },
+  });
   return toBlob(wb);
 }
 
@@ -425,4 +530,4 @@ async function writeTemplate() {
   return toBlob(wb);
 }
 
-export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, exportCodes, writeTemplate, STATUS_TEXT, METHOD_TEXT };
+export { importStudentsFile, parseText, rowsToStudents, looksLikePhone, exportSections, exportSession, exportCodes, exportDept, writeTemplate, rulesText, STATUS_TEXT, METHOD_TEXT };
