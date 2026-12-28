@@ -198,7 +198,8 @@ export async function print(kind, data, { landscape = false } = {}) {
   await nextTick();
   await Promise.all([...document.querySelectorAll('#print img')].map((i) => (i.complete ? null : new Promise((r) => { i.onload = i.onerror = r; }))));
   const size = document.createElement('style');
-  size.textContent = `@page { size: A4 ${landscape ? 'landscape' : 'portrait'}; }`;
+  const wall = kind === 'student' || kind === 'teacher'; // one sheet to hang up: no page number
+  size.textContent = `@page { size: A4 ${landscape ? 'landscape' : 'portrait'};${wall ? ' @bottom-center { content: none; }' : ''} }`;
   document.head.append(size);
   document.body.classList.add('printing');
   const title = document.title;
