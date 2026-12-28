@@ -1,0 +1,19 @@
+# تشغيل PostgREST خدمةً دائمة (الخطوات في HOSTING.md)
+[Unit]
+Description=PostgREST for Hadir
+After=network.target postgresql.service
+
+[Service]
+LoadCredential=postgrest.conf:/etc/hadir/postgrest.conf
+ExecStart=/usr/local/bin/postgrest ${CREDENTIALS_DIRECTORY}/postgrest.conf
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+LimitNOFILE=65536
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -9,7 +9,7 @@ const ASSETS = [
   'js/views/auth.js', 'js/views/shell.js', 'js/views/home.js', 'js/views/section.js', 'js/views/students.js', 'js/views/codes.js', 'js/views/live.js',
   'js/views/reports.js', 'js/views/dept.js', 'js/views/forms.js', 'js/views/settings.js', 'js/views/help.js',
   'js/core/absence.js', 'js/core/dept.js', 'js/core/model.js', 'js/core/evaluator.js', 'js/core/tokens.js', 'js/core/util.js', 'js/core/arabic.js', 'js/core/sha256.js',
-  'vendor/vue.global.prod.js', 'vendor/qrcode.mjs', 'vendor/exceljs.min.js',
+  'vendor/vue.global.prod.js', 'vendor/qrcode.js', 'vendor/exceljs.min.js',
   'fonts/cairo-arabic-wght-normal.woff2', 'fonts/cairo-latin-wght-normal.woff2', 'fonts/reem-kufi-arabic-wght-normal.woff2',
   'assets/logo.svg', 'assets/icon-192.png', 'assets/icon-512.png', 'assets/apple-touch-icon.png',
 ];

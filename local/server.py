@@ -10,6 +10,7 @@
 خيارات:   --port 7676  --site <مجلد الموقع>  --data <مجلد البيانات>  --no-browser
           --allow-remote-teacher   (السماح بفتح صفحة الأستاذ من جهاز آخر في الشبكة)
           --public                 (خادم الجامعة: للأساتذة والطلاب من أي مكان، بدلاً من Supabase)
+          --backup <ملف>           (نسخة كاملة من البيانات، والخادم يعمل)
           --wait-minutes 15        (مدة منع الدخول بعد أن يسجّل الطالب خروجه)
 
 البيانات تُحفظ في ملف data/hadir.db بجانب هذا الملف.
@@ -284,16 +285,21 @@ class Api:
             if not self.s.one('select 1 from accounts where code = ?', (c,)):
                 return c
 
-    def failed_attempt(self, a):
-        failed = a['failed'] + 1
-        if failed >= 8:
-            self.s.run('update accounts set failed = 0, locked_until = ? where id = ?', (now_ms() + 600000, a['id']))
-        else:
-            self.s.run('update accounts set failed = ? where id = ?', (failed, a['id']))
+    def unlocked(self, fn, *args):
+        """Hashing a password is slow on purpose: the phones and the other teachers are served meanwhile."""
+        self.s.lock.release()
+        try:
+            return fn(*args)
+        finally:
+            self.s.lock.acquire()
 
-    def check_locked(self, a):
+    def attempt(self, a):
+        """Counted before the password is checked, so that many at the same moment count too. The eighth wrong one in a row
+        closes the account for ten minutes; a right one starts the count again."""
         if a['locked_until'] and a['locked_until'] > now_ms():
             raise ApiError('LOCKED', retryAfter=int((a['locked_until'] - now_ms()) / 1000) + 1)
+        self.s.run('update accounts set locked_until = case when failed >= 7 then ? else null end, failed = case when failed >= 7 then 0 else failed + 1 end where id = ?',
+                   (now_ms() + 600000, a['id']))
 
     def limit(self, *buckets):
         for bucket, limit, window_ms in buckets if self.public else ():
@@ -310,7 +316,7 @@ class Api:
             raise ApiError('BAD_USERNAME')
         self.check_password(p.get('p_password'))
         name, subject = self.check_profile(p.get('p_display_name'), p.get('p_subject'))
-        self.limit(('reg:' + ctx['ip'], 20, 3600000), ('reg:all', 500, 3600000))
+        self.limit(('reg:' + ctx['ip'], 100, 3600000), ('reg:all', 1000, 3600000))
         if self.s.one('select 1 from accounts where username = ?', (user,)):
             raise ApiError('USERNAME_TAKEN')
         acc_id = p.get('p_id') or str(uuid.uuid4())
@@ -319,9 +325,13 @@ class Api:
         if self.get_account(acc_id):
             raise ApiError('EXISTS')
         key = new_recovery()
+        pw, rec = self.unlocked(hash_secret, p['p_password']), self.unlocked(hash_secret, norm_key(key))
         t = now_ms()
-        self.s.run('insert into accounts (id, username, display_name, subject, code, pw, rec, created_at, updated_at) values (?,?,?,?,?,?,?,?,?)',
-                   (acc_id, user, name, subject, self.free_code(p.get('p_code')), hash_secret(p['p_password']), hash_secret(norm_key(key)), t, t))
+        try:
+            self.s.run('insert into accounts (id, username, display_name, subject, code, pw, rec, created_at, updated_at) values (?,?,?,?,?,?,?,?,?)',
+                       (acc_id, user, name, subject, self.free_code(p.get('p_code')), pw, rec, t, t))
+        except sqlite3.IntegrityError:
+            raise ApiError('USERNAME_TAKEN')
         a = self.get_account(acc_id)
         return {'token': self.new_token(acc_id), 'account': account_json(a), 'recoveryKey': key, 'now': now_ms()}
 
@@ -352,32 +362,27 @@ class Api:
         return {'token': self.new_token(acc_id), 'account': account_json(a), 'now': now_ms()}
 
     def fn_login(self, p, ctx):
-        self.limit(('login:' + ctx['ip'], 60, 600000))
+        self.limit(('login:' + ctx['ip'], 300, 600000))
         user = str(p.get('p_username') or '').strip().lower()
         a = self.s.one('select * from accounts where username = ?', (user,))
-        if not a:
-            check_secret('x', 'bad')
-            raise ApiError('BAD_LOGIN')
-        self.check_locked(a)
-        if not check_secret(p.get('p_password') or '', a['pw']):
-            self.failed_attempt(a)
+        if a:
+            self.attempt(a)
+        if not self.unlocked(check_secret, p.get('p_password') or '', a['pw'] if a else 'bad'):
             raise ApiError('BAD_LOGIN')
         self.s.run('update accounts set failed = 0, locked_until = null where id = ?', (a['id'],))
         return {'token': self.new_token(a['id']), 'account': account_json(a), 'now': now_ms()}
 
     def fn_recover(self, p, ctx):
         self.check_password(p.get('p_new_password'))
-        self.limit(('login:' + ctx['ip'], 60, 600000))
+        self.limit(('login:' + ctx['ip'], 300, 600000))
         user = str(p.get('p_username') or '').strip().lower()
         a = self.s.one('select * from accounts where username = ?', (user,))
-        if not a or not a['rec']:
-            check_secret('x', 'bad')
+        if a:
+            self.attempt(a)
+        if not self.unlocked(check_secret, norm_key(p.get('p_recovery_key')), (a['rec'] if a else '') or 'bad'):
             raise ApiError('BAD_RECOVERY')
-        self.check_locked(a)
-        if not check_secret(norm_key(p.get('p_recovery_key')), a['rec']):
-            self.failed_attempt(a)
-            raise ApiError('BAD_RECOVERY')
-        self.s.run('update accounts set pw = ?, failed = 0, locked_until = null, updated_at = ? where id = ?', (hash_secret(p['p_new_password']), now_ms(), a['id']))
+        pw = self.unlocked(hash_secret, p['p_new_password'])
+        self.s.run('update accounts set pw = ?, failed = 0, locked_until = null, updated_at = ? where id = ?', (pw, now_ms(), a['id']))
         self.s.run('delete from logins where account_id = ?', (a['id'],))
         return {'token': self.new_token(a['id']), 'account': account_json(a), 'now': now_ms()}
 
@@ -400,25 +405,27 @@ class Api:
         acc = self.auth(p.get('p_token'))
         self.check_password(p.get('p_new'))
         a = self.get_account(acc)
-        if not check_secret(p.get('p_old') or '', a['pw']):
+        if not self.unlocked(check_secret, p.get('p_old') or '', a['pw']):
             raise ApiError('BAD_PASSWORD')
-        self.s.run('update accounts set pw = ?, updated_at = ? where id = ?', (hash_secret(p['p_new']), now_ms(), acc))
+        pw = self.unlocked(hash_secret, p['p_new'])
+        self.s.run('update accounts set pw = ?, updated_at = ? where id = ?', (pw, now_ms(), acc))
         self.s.run('delete from logins where account_id = ? and token_hash <> ?', (acc, sha(p['p_token'])))
         return {'ok': True}
 
     def fn_new_recovery(self, p, ctx):
         acc = self.auth(p.get('p_token'))
         a = self.get_account(acc)
-        if not check_secret(p.get('p_password') or '', a['pw']):
+        if not self.unlocked(check_secret, p.get('p_password') or '', a['pw']):
             raise ApiError('BAD_PASSWORD')
         key = new_recovery()
-        self.s.run('update accounts set rec = ?, updated_at = ? where id = ?', (hash_secret(norm_key(key)), now_ms(), acc))
+        rec = self.unlocked(hash_secret, norm_key(key))
+        self.s.run('update accounts set rec = ?, updated_at = ? where id = ?', (rec, now_ms(), acc))
         return {'recoveryKey': key}
 
     def fn_delete_account(self, p, ctx):
         acc = self.auth(p.get('p_token'))
         a = self.get_account(acc)
-        if not check_secret(p.get('p_password') or '', a['pw']):
+        if not self.unlocked(check_secret, p.get('p_password') or '', a['pw']):
             raise ApiError('BAD_PASSWORD')
         if self.only_head(acc):
             dept = self.member(acc)['dept_id']
@@ -597,7 +604,7 @@ class Api:
             if not a:
                 raise ApiError('UNKNOWN')
             listed = [e for e in listed if e['acc'] == a['id']]
-        if lim.full('bad:' + ip, 200, 600000) or lim.full('ex:' + ex, 10, 900000) or not lim.hit('ip:' + ip, 600, 600000):
+        if lim.full('bad:' + ip, 200, 600000) or lim.full('ex:' + ex, 10, 900000) or not lim.hit('ip:' + ip, 3000, 600000):
             raise ApiError('RATE')
         state = self.phone_state(phone)
         if state.get('wait'):
@@ -811,7 +818,7 @@ class Api:
     def fn_dept_delete(self, p, ctx):
         acc = self.auth(p.get('p_token'))
         dept = self.headed(acc)
-        if not check_secret(p.get('p_password') or '', self.get_account(acc)['pw']):
+        if not self.unlocked(check_secret, p.get('p_password') or '', self.get_account(acc)['pw']):
             raise ApiError('BAD_PASSWORD')
         self.drop_dept(dept)
         return {'ok': True}
@@ -955,6 +962,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'app': 'hadir', 'version': VERSION, 'port': self.server.server_port, 'ips': lan_addresses(), 'now': now_ms(), 'local': self.is_local()})
         if path == '/config.js':
             return self.serve_config()
+        if path == '/version.js':
+            return self.send(200, "self.HADIR_BUILD = '%s';\n" % self.server.build, TYPES['.js'], {'Cache-Control': 'no-cache'})
         return self.serve_file(path)
 
     def do_POST(self):
@@ -1041,6 +1050,37 @@ def find_site(arg):
     return None
 
 
+def site_build(site):
+    """Phones and laptops keep a copy of the pages: another number here, after any change in the files, brings them the new ones."""
+    h = hashlib.sha256()
+    for folder, inside, files in os.walk(site):
+        inside.sort()
+        for f in sorted(files):
+            full = os.path.join(folder, f)
+            with open(full, 'rb') as fh:
+                h.update(os.path.relpath(full, site).replace('\\', '/').encode('utf-8') + b'\0' + hashlib.sha256(fh.read()).digest())
+    return '%s-%s' % (VERSION, h.hexdigest()[:8])
+
+
+def backup(path, to):
+    """A complete copy, also while the server is working: the .db file alone misses what is still in its -wal file."""
+    if not os.path.isfile(path):
+        print('لا توجد بيانات في: %s' % os.path.abspath(path))
+        return 4
+    os.makedirs(os.path.dirname(os.path.abspath(to)), exist_ok=True)
+    part = to + '.part'
+    if os.path.exists(part):
+        os.remove(part)
+    src, dst = sqlite3.connect(path), sqlite3.connect(part)
+    src.backup(dst)
+    n = dst.execute("select (select count(*) from accounts), (select count(*) from docs where key like 'ses:%' and deleted = 0)").fetchone()
+    dst.close()
+    src.close()
+    os.replace(part, to)
+    print('حُفظت النسخة في %s: %d حساباً و%d محاضرة' % (os.path.abspath(to), n[0], n[1]))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description='حاضر - الخادم المحلي')
     ap.add_argument('--port', type=int, default=7676)
@@ -1050,10 +1090,13 @@ def main():
     ap.add_argument('--no-browser', action='store_true')
     ap.add_argument('--allow-remote-teacher', action='store_true')
     ap.add_argument('--public', action='store_true')
+    ap.add_argument('--backup', metavar='FILE')
     ap.add_argument('--wait-minutes', type=float, default=15, help=argparse.SUPPRESS)  # for the tests: the pages tell students 15
     ap.add_argument('--verbose', action='store_true')
     args = ap.parse_args()
 
+    if args.backup:
+        return backup(os.path.join(args.data, 'hadir.db'), args.backup)
     site = find_site(args.site)
     if not site:
         print('لم يتم العثور على مجلد الموقع (site). ضع server.py بجانب مجلد site ثم أعد التشغيل.')
@@ -1067,6 +1110,7 @@ def main():
         return 3
     httpd.api = Api(Store(os.path.join(args.data, 'hadir.db')), int(max(args.wait_minutes, 0) * 60000), args.public)
     httpd.site = site
+    httpd.build = site_build(site)
     httpd.verbose = args.verbose
     httpd.allow_remote_teacher = args.allow_remote_teacher or args.public
 

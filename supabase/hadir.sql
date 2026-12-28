@@ -312,7 +312,7 @@ begin
   if v_err is not null then return jsonb_build_object('error', v_err); end if;
   if length(v_name) < 2 or length(v_name) > 80 then return jsonb_build_object('error', 'BAD_NAME'); end if;
   if length(v_subject) < 1 or length(v_subject) > 80 then return jsonb_build_object('error', 'BAD_SUBJECT'); end if;
-  if (v_ip <> 'unknown' and not hadir__hit('reg:' || v_ip, 20, interval '1 hour')) or not hadir__hit('reg:all', 500, interval '1 hour') then
+  if (v_ip <> 'unknown' and not hadir__hit('reg:' || v_ip, 100, interval '1 hour')) or not hadir__hit('reg:all', 1000, interval '1 hour') then
     return jsonb_build_object('error', 'RATE');
   end if;
   if exists (select 1 from hadir_accounts where username = v_user) then return jsonb_build_object('error', 'USERNAME_TAKEN'); end if;
@@ -340,7 +340,7 @@ declare
   v_user text := lower(btrim(coalesce(p_username, '')));
   a hadir_accounts;
 begin
-  if hadir__client_ip() <> 'unknown' and not hadir__hit('login:' || hadir__client_ip(), 60, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
+  if hadir__client_ip() <> 'unknown' and not hadir__hit('login:' || hadir__client_ip(), 300, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
   select * into a from hadir_accounts where username = v_user;
   if a.id is null then
     perform crypt(coalesce(p_password, ''), gen_salt('bf', 10)); -- same delay whether the user exists or not
@@ -368,7 +368,7 @@ declare
   a hadir_accounts;
 begin
   if v_err is not null then return jsonb_build_object('error', v_err); end if;
-  if hadir__client_ip() <> 'unknown' and not hadir__hit('login:' || hadir__client_ip(), 60, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
+  if hadir__client_ip() <> 'unknown' and not hadir__hit('login:' || hadir__client_ip(), 300, interval '10 minutes') then return jsonb_build_object('error', 'RATE'); end if;
   select * into a from hadir_accounts where username = v_user;
   if a.id is null then
     perform crypt('x', gen_salt('bf', 10));
@@ -640,7 +640,7 @@ declare
 begin
   if v_ex = '' or length(v_ex) > 40 then return jsonb_build_object('error', 'BAD_INPUT'); end if;
   if hadir__full('slogin-bad:' || v_ip, 60, interval '10 minutes')
-     or not hadir__hit('slogin:' || v_ip, 600, interval '10 minutes')
+     or not hadir__hit('slogin:' || v_ip, 3000, interval '10 minutes')
      or not hadir__hit('slogin-exam:' || v_ex, 15, interval '10 minutes')
      or not hadir__hit('slogin:all', 30000, interval '1 hour') then
     return jsonb_build_object('error', 'RATE');
@@ -699,7 +699,7 @@ begin
   -- a whole class can share one address (the college network, or the phone company's), so the address limits are wide.
   -- What stops guessing is the limit on wrong codes for one exam number.
   if hadir__full('code-bad:' || v_ip, 200, interval '10 minutes') or hadir__full('code-ex:' || v_ex, 10, interval '15 minutes')
-     or not hadir__hit('slogin:' || v_ip, 600, interval '10 minutes') or not hadir__hit('slogin:all', 30000, interval '1 hour') then
+     or not hadir__hit('slogin:' || v_ip, 3000, interval '10 minutes') or not hadir__hit('slogin:all', 30000, interval '1 hour') then
     return jsonb_build_object('error', 'RATE');
   end if;
   v_phone := hadir__sha(p_dev);

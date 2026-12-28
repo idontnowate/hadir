@@ -1,5 +1,5 @@
 /* رسم رمز QR كصورة SVG داخل المتصفح (بدون إنترنت). */
-import QR from '../vendor/qrcode.mjs';
+import QR from '../vendor/qrcode.js';
 
 export function qrSvg(text, { dark = '#0b1220', light = '#ffffff', margin = 1, ecl = 'M' } = {}) {
   const q = QR.create(String(text).slice(0, 900), { errorCorrectionLevel: ecl });

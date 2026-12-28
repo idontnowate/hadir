@@ -800,6 +800,16 @@
     return next();
   }
 
+  /**
+   * A slow network can bring a scan to the server after its code has changed. It goes once more with the time of the scan, and the
+   * teacher's page compares that with the time the code was on the screen, as for a scan saved without a connection.
+   */
+  function sendLate(it, took, w) {
+    if (w.timeout || w.res.ok || took < 4000 || ['EXPIRED', 'CLOSED'].indexOf(w.res.code) < 0) return w;
+    return O.submitScan(CFG, it, phone, true).then(function () { return saveItem(it); }).then(function () { return waitAnswer(it, 20000); })
+      .then(function (x) { return x.timeout || x.res.ok ? x : w; }, function () { return w; });
+  }
+
   function requestBackgroundSend() {
     if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
     navigator.serviceWorker.ready.then(function (reg) {
@@ -988,7 +998,8 @@
         }
         if (r.error) return finish(it, r.error, { online: true, before: before });
         openSheet({ busy: true, title: 'جارٍ تسجيل حضورك…', text: 'بانتظار تأكيد جهاز الأستاذ' });
-        return waitAnswer(it, 20000).then(function (w) {
+        var took = Date.now() - it.scannedAt;
+        return waitAnswer(it, 20000).then(sendLate.bind(null, it, took)).then(function (w) {
           if (!w.timeout) return finish(it, w.res, { online: true, before: before });
           renderHome();
           return showWaiting(it);

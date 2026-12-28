@@ -1,0 +1,5 @@
+# أسهل طريقة: يحصل Caddy على شهادة HTTPS ويجددها وحده. غيّر الاسم في السطر التالي فقط.
+attendance.example.edu.iq {
+	encode gzip
+	reverse_proxy 127.0.0.1:7676
+}

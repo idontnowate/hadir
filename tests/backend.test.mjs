@@ -574,15 +574,23 @@ test('the server of a university: open to teachers everywhere, limits per addres
   const reg = await rpc('register', { ...one, p_username: user }, undefined, at);
   assert.ok(reg.token, JSON.stringify(reg));
   let last;
-  for (let i = 0; i < 20; i++) last = await rpc('register', { ...one, p_username: `${user}-${i}` }, undefined, at);
-  assert.equal(last.error, 'RATE', '20 accounts an hour from one address');
+  // a training day: every teacher of a college behind one address
+  for (let i = 0; i < 99; i++) last = await rpc('register', { ...one, p_username: user }, undefined, at);
+  assert.equal(last.error, 'USERNAME_TAKEN');
+  assert.equal((await rpc('register', { ...one, p_username: `${user}-1` }, undefined, at)).error, 'RATE', '100 an hour from one address');
   // the web server in front adds the address it saw at the end: what the visitor wrote before it does not count
   assert.equal((await rpc('register', { ...one, p_username: `${user}-x` }, undefined, { 'x-forwarded-for': `1.2.3.4, ${at['x-forwarded-for']}` })).error, 'RATE');
   assert.ok((await rpc('register', { ...one, p_username: `${user}-y` })).token, 'other addresses are not affected');
-  for (let i = 0; i < 61; i++) last = await rpc('login', { p_username: `nobody-${i}-${user}`, p_password: 'x' }, undefined, at);
-  assert.equal(last.error, 'RATE');
-  assert.equal((await rpc('login', { p_username: user, p_password: 'secret12' }, undefined, at)).error, 'RATE');
-  assert.ok((await rpc('login', { p_username: user, p_password: 'secret12' })).token);
+  // many guesses at the same moment count too, and nobody waits for them
+  const began = Date.now();
+  const guesses = Promise.all(Array.from({ length: 24 }, (_, i) => rpc('login', { p_username: user, p_password: `wrong-${i}` })));
+  await rpc('time');
+  const waited = Date.now() - began;
+  const said = (await guesses).map((r) => r.error);
+  assert.equal(said.filter((x) => x === 'BAD_LOGIN').length, 8);
+  assert.equal(said.filter((x) => x === 'LOCKED').length, 16);
+  assert.ok(waited < 400, `waited ${waited} ms`);
+  assert.equal((await rpc('login', { p_username: user, p_password: 'secret12' })).error, 'LOCKED');
   assert.equal((await rpc('adopt', { p_account: { id: 'b3b3b3b3-1111-4222-8333-444455556666', username: `${user}-z`, displayName: 'من الموقع', subject: 'رسم', code: 'Qw3rTy7u' }, p_password: 'cloudpass1' })).error, 'LOCAL_ONLY');
   assert.deepEqual(Object.keys(await (await fetch(`${base}/api/info`)).json()).sort(), ['app', 'now', 'version']);
   assert.equal(await (await fetch(`${base}/config.js`)).text(), 'self.HADIR_CONFIG = { server: true };\n', 'the pages never talk to Supabase');

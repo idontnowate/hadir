@@ -1,0 +1,22 @@
+# تشغيل «حاضر» خدمةً دائمة على لينكس (الخطوات في HOSTING.md)
+[Unit]
+Description=Hadir - student attendance
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/hadir/local/server.py --public --no-browser --data /var/lib/hadir
+# a user of its own that can write in /var/lib/hadir only
+DynamicUser=yes
+StateDirectory=hadir
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+LimitNOFILE=65536
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
