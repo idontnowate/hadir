@@ -198,10 +198,10 @@ function lanTarget() {
 function studentBase() {
   if (MODE === 'cloud') {
     const u = new URL('s/', location.href);
-    return { url: u.origin + u.pathname, label: location.host };
+    return { url: u.origin + u.pathname, label: (u.host + u.pathname).replace(/\/$/, '') };
   }
   const t = lanTarget();
-  return t ? { url: `http://${t.host}:${t.port}/s/`, label: `${t.host}:${t.port}`, host: t.host, port: t.port } : null;
+  return t ? { url: `http://${t.host}:${t.port}/s/`, label: `${t.host}:${t.port}/s`, host: t.host, port: t.port } : null;
 }
 
 function serverInfo() {
